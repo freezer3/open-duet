@@ -35,6 +35,16 @@ Open `http://localhost:3100`. If occupied, choose an unused port and set `RADAR_
 actual URL. Reuse the intended checkout and server. The local SQLite/D1 database initializes under
 `.wrangler/`; no Cloudflare account or hosted deployment is required.
 
+For everyday use run the built app. It is much lighter than the development server and never covers a
+card with a code error window. Build again after every change to the source, then restart it:
+
+```sh
+npm run build
+npm run serve -- --host localhost --port 3100 --strictPort
+```
+
+Both servers use the same database, so run only one of them at a time.
+
 Keep the app on loopback. This is a trusted single-user app with unauthenticated routes, not a
 multi-user service. Do not expose it with `0.0.0.0` or a public tunnel. Only ingest trusted agent
 content. A private repository does not protect an exposed server.
