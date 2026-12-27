@@ -294,7 +294,8 @@ footer.radar-footer i.is-stale { display: inline-block; vertical-align: middle; 
 .settings-head p { margin: 0; color: var(--ink-3); font-size: .8rem; max-width: 68ch; }
 .settings-dream { width: 100%; min-height: 320px; padding: 16px 18px; border: 1px solid var(--line); border-radius: var(--r); background: #fbfaf8; font: inherit; font-size: .94rem; line-height: 1.6; resize: vertical; }
 .settings-dream:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(91,79,233,.12); }
-.settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.settings-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+.settings-actions span { color: var(--ink-2); font-size: .82rem; }
 .settings-actions button, .settings-row-actions button { min-height: 34px; padding: 0 14px; border-radius: 999px; color: var(--ink-2); font-size: .82rem; font-weight: 600; }
 .settings-actions button:hover, .settings-row-actions button:hover { background: #eceae4; color: var(--ink); }
 .settings-actions button.is-dark { color: white; background: var(--ink); }
@@ -354,7 +355,7 @@ footer.radar-footer i.is-stale { display: inline-block; vertical-align: middle; 
   footer.radar-footer { display: none; }
   footer.radar-footer:has(.is-stale) { display: flex; position: fixed; z-index: 3; left: 50%; bottom: calc(max(6px, env(safe-area-inset-bottom)) + 8px); min-width: 160px; min-height: 28px; padding: 0 12px; border-radius: 999px; background: var(--warn-soft); transform: translateX(-50%); pointer-events: none; }
   .radar-tell:not(.is-open) { background: var(--accent); }
-  /* On top, so a message never pushes the buttons away from under a finger. */
+  /* On top, so a message never moves the rows below the card. */
   .radar-message { order: -1; max-height: 40dvh; margin: 0; }
   .radar-task { padding: 16px; overflow: auto; }
   .radar-task label.is-once textarea { height: 140px; }

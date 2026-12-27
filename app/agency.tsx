@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cardDraftKey, keepSelectedCard, nextCardAfterRemoval } from "../lib/card-focus";
 import { cardShortcut } from "../lib/card-shortcut";
 import { clusterForCard, type Topic } from "../lib/card-cluster";
@@ -412,15 +412,10 @@ export function Agency() {
   // `?card=<id>` opens one exact card on first load, whatever lane it sits in.
   const deepLinkHandledRef = useRef(false);
 
-  // On touch a decision waits a moment after the card or its text changes, whatever changed it: a
-  // tap meant for what was there before must not decide this unread.
   const selectIdea = useCallback((idea: Idea | null) => {
     const shown = selectedIdeaRef.current;
     const revised = idea !== null && idea.id === shown?.id && idea.version !== shown.version;
-    if (isTouch() && idea && (revised || idea.id !== shown?.id)) {
-      tapRestUntilRef.current = Date.now() + TAP_REST_MS;
-      if (revised) setMessage("This card was just updated. Read it again before you decide.");
-    }
+    if (revised && isTouch()) setMessage("This card was just updated. Read it again before you decide.");
     selectedIdeaRef.current = idea;
     setSelectedIdea(idea);
   }, []);
@@ -562,6 +557,11 @@ export function Agency() {
     box.style.height = "";
     if (feedback) box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
   }, [feedback, active?.id]);
+  // On touch a decision waits a moment after anything that puts something else under the finger:
+  // another card, new text on this one, a notice that moves its buttons, a closed composer.
+  useLayoutEffect(() => {
+    if (isTouch()) tapRestUntilRef.current = Date.now() + TAP_REST_MS;
+  }, [active?.id, active?.version, view, composer, message, noteMaybeSent]);
   const sending = active !== null && sendingIds.includes(active.id);
   const activeLiveState = latestSelected ?? active;
   const activeJob = activeLiveState?.jobId ? {

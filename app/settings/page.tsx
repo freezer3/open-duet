@@ -85,6 +85,7 @@ export default function SettingsPage() {
         <textarea className="settings-dream" value={dream} disabled={!state.data} onChange={(event) => writeDraft("dream", event.target.value)} placeholder="What you are aiming at, what to keep monitoring, what to leave alone." />
         {error?.section === "dream" && <p className="radar-task-error" role="alert">{error.text}</p>}
         <div className="settings-actions">
+          {dreamChanged && dreamDraft !== null && <><span role="status">Not saved yet</span><button disabled={busy} onClick={() => writeDraft("dream", null)}>Discard edit</button></>}
           <button className="is-dark" disabled={!dreamChanged || busy} onClick={() => void saveDream()}>{dreamChanged ? "Save dream" : "Saved"}</button>
         </div>
       </section>
