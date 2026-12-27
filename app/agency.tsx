@@ -349,6 +349,9 @@ export function Agency() {
   // The last refresh failed: everything on screen stays, the poll keeps trying.
   const [stale, setStale] = useState(false);
   const staleRef = useRef(false);
+  // The lane on screen now, for work that finishes after the user moved on.
+  const viewRef = useRef(view);
+  useEffect(() => { viewRef.current = view; }, [view]);
   const [, setLiveDecision] = useState({ key: "", activeMs: 0 });
   const liveDecisionByCardRef = useRef<Record<string, number>>({});
   const attentionTrackerRef = useRef<AttentionTracker | null>(null);
@@ -366,7 +369,7 @@ export function Agency() {
     setStale(next);
   }, []);
 
-  // Never throws: a failed read only marks the page stale.
+  // Never throws: a failed read only marks the page stale. Returns the state it put on screen, if any.
   const load = useCallback(async (
     targetView: Idea["status"] = view,
     selection?: { preferred: Idea | null; excludeId?: number },
@@ -385,9 +388,9 @@ export function Agency() {
       next = await fetchJson<RadarState>(stateUrl, "ideas");
     } catch {
       if (requestId === loadRequestRef.current) markStale(true);
-      return;
+      return null;
     }
-    if (requestId !== loadRequestRef.current) return;
+    if (requestId !== loadRequestRef.current) return null;
     markStale(false);
     if (!deepLinkHandledRef.current) {
       deepLinkHandledRef.current = true;
@@ -398,7 +401,7 @@ export function Agency() {
         setView(requested.status);
         selectIdea(requested);
         setLoading(false);
-        return;
+        return next;
       }
     }
     const visible = ideasForView(next.ideas, targetView, sortRef.current).filter((idea) => idea.id !== selection?.excludeId);
@@ -406,6 +409,7 @@ export function Agency() {
     const anchor = selection ? selection.preferred : selectedIdeaRef.current;
     selectIdea(keepSelectedCard(anchor, visible, next.ideas));
     setLoading(false);
+    return next;
   }, [markStale, selectIdea, view]);
 
   useEffect(() => {
@@ -542,6 +546,18 @@ export function Agency() {
     }).catch(() => undefined);
   }, [takePendingActiveMs]);
 
+  // After a click without a clear answer: refresh the card, never replay the click.
+  // A decision that was saved after all must not leave the card asking for it again.
+  const recheckCard = useCallback(async (target: Idea) => {
+    const wasOpen = selectedIdeaRef.current?.id === target.id;
+    const latest = await load(viewRef.current);
+    if (!latest || !wasOpen || selectedIdeaRef.current?.id !== target.id) return;
+    const current = latest.ideas.find((idea) => idea.id === target.id);
+    if (current && current.status !== "working") return;
+    if (!current) selectIdea(nextCardAfterRemoval(target.id, ideasForView(latest.ideas, viewRef.current, sortRef.current)));
+    if (target.status !== "working") setMessage(`Your decision on “${target.headline}” is already saved.`);
+  }, [load, selectIdea]);
+
   const sendToAgent = useCallback(async (target: Idea, action: "do" | "change" | "no", label: string, prompt = "", note = "") => {
     const activeMs = takePendingActiveMs(target.id, target.version);
     try {
@@ -553,19 +569,15 @@ export function Agency() {
       setMessage(status === 409
         ? "Nothing sent. Check the current card and try again. Your draft is saved."
         : status === null
-          ? "Could not confirm that. Your text is still here; check that the card is not already in Working before you send it again."
+          ? action === "no"
+            ? "Could not confirm the skip. If the card stays here, skip it again."
+            : "Could not confirm that. Your text is still here; check that the card is not already in Working before you send it again."
           : "That did not reach the agent. Try once more. Your text is still here.");
-      // A click racing a revision is not approval for the new action. Refresh
-      // the card, keep the draft, and never replay the rejected action.
-      await load();
+      // A click racing a revision is not approval for the new action. Not
+      // awaited: a server that hangs must not keep the text box locked.
+      void recheckCard(target);
       return false;
     }
-    const targetDraftKey = cardDraftKey(target);
-    setFeedbackDrafts((current) => {
-      const next = { ...current };
-      delete next[targetDraftKey];
-      return next;
-    });
     setMessage("");
     const targetView = action === "no" ? view : "new";
     const nextSelection = targetView === view
@@ -575,7 +587,7 @@ export function Agency() {
     selectIdea(nextSelection);
     await load(targetView, { preferred: nextSelection, excludeId: target.id });
     return true;
-  }, [data.ideas, load, selectIdea, takePendingActiveMs, view, visibleIdeas]);
+  }, [data.ideas, load, recheckCard, selectIdea, takePendingActiveMs, view, visibleIdeas]);
 
   const handleCardAction = useCallback((payload: CardAction) => {
       if (!active) return;
@@ -598,13 +610,21 @@ export function Agency() {
 
     setFeedbackSubmitting(true);
     try {
-      await sendToAgent(
+      const sent = await sendToAgent(
         target,
         "change",
         "New context",
         "",
         note,
       );
+      // Only a note that was sent leaves the box; other buttons do not carry it.
+      if (sent) {
+        setFeedbackDrafts((current) => {
+          const next = { ...current };
+          delete next[cardDraftKey(target)];
+          return next;
+        });
+      }
     } finally {
       setFeedbackSubmitting(false);
     }

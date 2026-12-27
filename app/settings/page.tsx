@@ -3,9 +3,10 @@
 import Link from "next/link";
 import { useState } from "react";
 import type { Topic } from "../../lib/card-cluster";
-import { fetchJson, postJson } from "../../lib/fetch-json";
+import { ApiError, fetchJson, postJson } from "../../lib/fetch-json";
 import { useJson } from "../../lib/use-json";
 
+type Section = "dream" | "topics";
 type Draft = { id?: string; label: string; hint: string };
 
 export default function SettingsPage() {
@@ -20,16 +21,17 @@ export default function SettingsPage() {
   const dream = dreamDraft ?? savedDream;
   const [editing, setEditing] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ section: Section; text: string } | null>(null);
 
-  async function save(write: () => Promise<unknown>) {
+  async function save(section: Section, write: () => Promise<unknown>) {
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       await write();
       return true;
-    } catch {
-      setError("That was not saved. What you typed is still here. Try again in a moment.");
+    } catch (failure) {
+      const refused = failure instanceof ApiError && failure.status !== null && failure.status < 500;
+      setError({ section, text: refused ? `That was not saved. ${failure.message}` : "That was not saved. What you typed is still here. Try again in a moment." });
       return false;
     } finally {
       setBusy(false);
@@ -38,17 +40,17 @@ export default function SettingsPage() {
   async function saveDream() {
     const text = dream.trim();
     if (!text || text === savedDream.trim()) return;
-    if (await save(() => postJson<{ ok: boolean }>("/api/context", "ok", { text }))) setJustSavedDream(text);
+    if (await save("dream", () => postJson<{ ok: boolean }>("/api/context", "ok", { text }))) setJustSavedDream(text);
   }
   async function saveTopic() {
     if (!editing || !editing.label.trim()) return;
-    if (!await save(() => postJson<{ ok: boolean }>("/api/topics", "ok", editing))) return;
+    if (!await save("topics", () => postJson<{ ok: boolean }>("/api/topics", "ok", editing))) return;
     setEditing(null);
     setTopicsRevision((current) => current + 1);
   }
   async function removeTopic(id: string) {
     if (!window.confirm("Remove this topic? Its cards stay and show under All until they are refiled.")) return;
-    if (await save(() => fetchJson<{ ok: boolean }>(`/api/topics?id=${encodeURIComponent(id)}`, "ok", { method: "DELETE" }))) setTopicsRevision((current) => current + 1);
+    if (await save("topics", () => fetchJson<{ ok: boolean }>(`/api/topics?id=${encodeURIComponent(id)}`, "ok", { method: "DELETE" }))) setTopicsRevision((current) => current + 1);
   }
 
   const dreamChanged = dream.trim() !== savedDream.trim();
@@ -60,7 +62,6 @@ export default function SettingsPage() {
         <span />
       </header>
       {(state.failed || list.failed) && <p className="stats-loading" role="status">Can’t load your settings right now. Retrying…</p>}
-      {error && <p className="radar-task-error" role="alert">{error}</p>}
 
       <section className="settings-block">
         <div className="settings-head">
@@ -68,6 +69,7 @@ export default function SettingsPage() {
           <p>Your goals and priorities. Your coding agent reads this before finding ideas and keeps its private profile up to date. Edit it whenever your priorities change.</p>
         </div>
         <textarea className="settings-dream" value={dream} disabled={!state.data} onChange={(event) => setDreamDraft(event.target.value)} placeholder="What you are aiming at, what to keep monitoring, what to leave alone." />
+        {error?.section === "dream" && <p className="radar-task-error" role="alert">{error.text}</p>}
         <div className="settings-actions">
           <button className="is-dark" disabled={!dreamChanged || busy} onClick={() => void saveDream()}>{dreamChanged ? "Save dream" : "Saved"}</button>
         </div>
@@ -92,6 +94,7 @@ export default function SettingsPage() {
             </li>
           ))}
         </ul>
+        {error?.section === "topics" && <p className="radar-task-error" role="alert">{error.text}</p>}
         {editing ? (
           <div className="settings-editor">
             <label><span>Name</span><input value={editing.label} onChange={(e) => setEditing({ ...editing, label: e.target.value })} placeholder="e.g. Hiring" /></label>
