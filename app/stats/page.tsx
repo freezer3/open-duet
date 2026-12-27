@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useJson } from "../../lib/use-json";
 
 type Bucket = { do: number; change: number; no: number; parked: number; likedPoints: number; medianActiveMs: number | null; medianDoMs: number | null; decided: number; doRate: number | null };
 type Stats = {
@@ -70,13 +71,8 @@ function Split({ b }: { b: { do: number; change: number; no: number } }) {
 
 export default function StatsPage() {
   const [days, setDays] = useState(7);
-  const [stats, setStats] = useState<Stats | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/stats?days=${days}`, { cache: "no-store" }).then((r) => r.json()).then((s: Stats) => { if (!cancelled) setStats(s); });
-    return () => { cancelled = true; };
-  }, [days]);
-  if (!stats) return <main className="stats-shell"><p className="stats-loading">Counting…</p></main>;
+  const { data: stats, failed } = useJson<Stats>(`/api/stats?days=${days}`, "total");
+  if (!stats) return <main className="stats-shell"><p className="stats-loading" role="status">{failed ? "Can’t load the stats right now. Retrying…" : "Counting…"}</p></main>;
   const t = stats.total;
   const today = new Date().toLocaleDateString("en-CA");
   const todayRow = stats.days_series.find((r) => r.day === today);
@@ -89,6 +85,7 @@ export default function StatsPage() {
         <Link href="/" className="stats-back">← Back</Link>
         <nav>{[7, 30, 90].map((d) => <button key={d} className={d === days ? "is-active" : ""} onClick={() => setDays(d)}>{d} days</button>)}</nav>
       </header>
+      {failed && <p className="stats-loading" role="status">Can’t refresh the stats right now. Retrying…</p>}
 
       <section className="stats-hero">
         <div>

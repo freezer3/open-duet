@@ -5,8 +5,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cardDraftKey, keepSelectedCard, nextCardAfterRemoval } from "../lib/card-focus";
 import { cardShortcut } from "../lib/card-shortcut";
 import { clusterForCard, type Topic } from "../lib/card-cluster";
+import { ApiError, fetchJson, postJson, RETRY_MS } from "../lib/fetch-json";
 import { compareByImpact, impactPoints } from "../lib/rise";
 import { MAX_TASK_LENGTH, submitNewTask } from "../lib/task-submission";
+import { useJson } from "../lib/use-json";
 
 type Idea = {
   id: number;
@@ -257,22 +259,16 @@ function dayLabel(key: string) {
   return new Date(`${key}T12:00:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
 }
 
-function DoneList({ ideas, topics, onAction, onInteraction }: { ideas: Idea[]; topics: Topic[]; onAction: (idea: Idea, action: CardAction) => void; onInteraction: (idea: Idea, action: string, label: string) => void }) {
+function DoneCard({ idea, onAction, onInteraction }: { idea: Idea; onAction: (action: CardAction) => void; onInteraction: (action: string, label: string) => void }) {
+  const { data, failed } = useJson<{ ideas: Idea[] }>(`/api/state?view=done&only=${idea.id}`, "ideas");
+  const cardHtml = data?.ideas[0]?.cardHtml || idea.cardHtml;
+  if (cardHtml) return <AgentCard idea={{ ...idea, cardHtml }} actionable={false} onAction={onAction} onInteraction={onInteraction} />;
+  return <p className="radar-done-empty">{failed ? "Can’t load this card right now. Retrying…" : "Loading card…"}</p>;
+}
+
+function DoneList({ ideas, stale, topics, onAction, onInteraction }: { ideas: Idea[]; stale: boolean; topics: Topic[]; onAction: (idea: Idea, action: CardAction) => void; onInteraction: (idea: Idea, action: string, label: string) => void }) {
   const [day, setDay] = useState<string>("all");
   const [openId, setOpenId] = useState<number | null>(null);
-  const [cardHtml, setCardHtml] = useState<Record<number, string>>({});
-  useEffect(() => {
-    if (!openId || cardHtml[openId]) return;
-    let cancelled = false;
-    fetch(`/api/state?view=done&only=${openId}`, { cache: "no-store" })
-      .then((response) => response.json())
-      .then((state: { ideas: Idea[] }) => {
-        const html = state.ideas[0]?.cardHtml ?? "";
-        if (!cancelled) setCardHtml((current) => ({ ...current, [openId]: html }));
-      })
-      .catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [openId, cardHtml]);
   const groups = useMemo(() => {
     const map = new Map<string, Idea[]>();
     for (const idea of ideas) {
@@ -310,9 +306,7 @@ function DoneList({ ideas, topics, onAction, onInteraction }: { ideas: Idea[]; t
                     {open && (
                       <div className="radar-done-card">
                         {idea.jobResult && <p className="radar-done-result">{summarizeJobResult(idea.jobResult)}</p>}
-                        {cardHtml[idea.id] || idea.cardHtml
-                          ? <AgentCard idea={{ ...idea, cardHtml: cardHtml[idea.id] || idea.cardHtml }} actionable={false} onAction={(action) => onAction(idea, action)} onInteraction={(action, label) => onInteraction(idea, action, label)} />
-                          : <p className="radar-done-empty">Loading card…</p>}
+                        <DoneCard idea={idea} onAction={(action) => onAction(idea, action)} onInteraction={(action, label) => onInteraction(idea, action, label)} />
                       </div>
                     )}
                   </li>
@@ -321,7 +315,7 @@ function DoneList({ ideas, topics, onAction, onInteraction }: { ideas: Idea[]; t
             </ul>
           </section>
         ))}
-        {!shown.length && <p className="radar-done-empty">Nothing done on that day.</p>}
+        {!shown.length && <p className="radar-done-empty">{stale ? "Can’t load this list right now. Retrying…" : "Nothing done on that day."}</p>}
       </div>
     </section>
   );
@@ -352,6 +346,9 @@ export function Agency() {
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(true);
+  // The last refresh failed: everything on screen stays, the poll keeps trying.
+  const [stale, setStale] = useState(false);
+  const staleRef = useRef(false);
   const [, setLiveDecision] = useState({ key: "", activeMs: 0 });
   const liveDecisionByCardRef = useRef<Record<string, number>>({});
   const attentionTrackerRef = useRef<AttentionTracker | null>(null);
@@ -364,6 +361,12 @@ export function Agency() {
     setSelectedIdea(idea);
   }, []);
 
+  const markStale = useCallback((next: boolean) => {
+    staleRef.current = next;
+    setStale(next);
+  }, []);
+
+  // Never throws: a failed read only marks the page stale.
   const load = useCallback(async (
     targetView: Idea["status"] = view,
     selection?: { preferred: Idea | null; excludeId?: number },
@@ -377,9 +380,15 @@ export function Agency() {
       ?? selectedIdeaRef.current?.id
       ?? (!deepLinkHandledRef.current && Number.isInteger(deepLinkedCardId) && deepLinkedCardId > 0 ? deepLinkedCardId : null);
     if (requestedCardId) stateUrl.searchParams.set("card", String(requestedCardId));
-    const response = await fetch(stateUrl, { cache: "no-store" });
-    const next = (await response.json()) as RadarState;
+    let next: RadarState;
+    try {
+      next = await fetchJson<RadarState>(stateUrl, "ideas");
+    } catch {
+      if (requestId === loadRequestRef.current) markStale(true);
+      return;
+    }
     if (requestId !== loadRequestRef.current) return;
+    markStale(false);
     if (!deepLinkHandledRef.current) {
       deepLinkHandledRef.current = true;
       const requestedId = Number(new URLSearchParams(window.location.search).get("card"));
@@ -397,7 +406,7 @@ export function Agency() {
     const anchor = selection ? selection.preferred : selectedIdeaRef.current;
     selectIdea(keepSelectedCard(anchor, visible, next.ideas));
     setLoading(false);
-  }, [selectIdea, view]);
+  }, [markStale, selectIdea, view]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -411,11 +420,8 @@ export function Agency() {
     let cancelled = false;
     let timer = 0;
     const refresh = async () => {
-      try {
-        await load();
-      } finally {
-        if (!cancelled) timer = window.setTimeout(refresh, document.hidden ? 30000 : 10000);
-      }
+      await load();
+      if (!cancelled) timer = window.setTimeout(refresh, document.hidden ? 30000 : staleRef.current ? RETRY_MS : 10000);
     };
     timer = window.setTimeout(refresh, 0);
     return () => {
@@ -538,27 +544,22 @@ export function Agency() {
 
   const sendToAgent = useCallback(async (target: Idea, action: "do" | "change" | "no", label: string, prompt = "", note = "") => {
     const activeMs = takePendingActiveMs(target.id, target.version);
-    const response = await fetch("/api/ideas/action", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id: target.id, version: target.version, status: target.status, action, label, prompt, note, activeMs }),
-    });
-    if (response.status === 409) {
+    try {
+      await postJson<{ ok: boolean }>("/api/ideas/action", "ok", { id: target.id, version: target.version, status: target.status, action, label, prompt, note, activeMs });
+    } catch (error) {
       const tracker = attentionTrackerRef.current;
       if (tracker?.id === target.id && tracker.version === target.version) tracker.pendingActiveMs += activeMs;
+      const status = error instanceof ApiError ? error.status : null;
+      setMessage(status === 409
+        ? "Nothing sent. Check the current card and try again. Your draft is saved."
+        : status === null
+          ? "Could not confirm that. Your text is still here; check that the card is not already in Working before you send it again."
+          : "That did not reach the agent. Try once more. Your text is still here.");
       // A click racing a revision is not approval for the new action. Refresh
       // the card, keep the draft, and never replay the rejected action.
       await load();
-      setMessage("Nothing sent. Check the current card and try again. Your draft is saved.");
       return false;
     }
-    if (!response.ok) {
-      const tracker = attentionTrackerRef.current;
-      if (tracker?.id === target.id && tracker.version === target.version) tracker.pendingActiveMs += activeMs;
-      setMessage("That did not reach the agent. Try once more.");
-      return false;
-    }
-    await response.json().catch(() => undefined);
     const targetDraftKey = cardDraftKey(target);
     setFeedbackDrafts((current) => {
       const next = { ...current };
@@ -700,19 +701,14 @@ export function Agency() {
         setView("new");
         selectIdea(next);
         setMessage(`Task queued · #${jobId}. You can keep reviewing.`);
-        // Refresh failure must not make a saved task look unsent.
-        void load("new", { preferred: next }).catch(() => undefined);
+        void load("new", { preferred: next });
       } else {
-        const response = await fetch("/api/context", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: dream }) });
-        if (!response.ok) {
-          const result = await response.json().catch(() => null) as { error?: string } | null;
-          throw new Error(result?.error || "Your context was not saved. Try again.");
-        }
+        await postJson<{ ok: boolean }>("/api/context", "ok", { text: dream });
         setComposer(null);
         await load();
       }
     } catch (error) {
-      setComposerError(error instanceof TypeError
+      setComposerError(error instanceof ApiError && error.status === null
         ? "Could not confirm delivery. Your draft is still here; check Working before sending again."
         : error instanceof Error ? error.message : "Could not send. Your draft is still here.");
     } finally {
@@ -754,7 +750,7 @@ export function Agency() {
   }
 
 
-  if (loading) return <main className="radar-loading">Opening Agency…</main>;
+  if (loading) return <main className="radar-loading" role="status">{stale ? "Agency is not answering yet. Retrying…" : "Opening Agency…"}</main>;
   if (!data.context?.text?.trim()) {
     return (
       <main className="radar-shell radar-first-run">
@@ -841,7 +837,7 @@ export function Agency() {
           </footer>
         </section>
       ) : view === "done" ? (
-        <DoneList ideas={visibleIdeas} topics={data.topics} onAction={(idea, action) => { if (action.action === "open" && action.url) window.open(new URL(action.url, window.location.origin).toString(), "_blank", "noopener"); }} onInteraction={(idea, action, label) => recordCardInteraction(idea, action, label)} />
+        <DoneList ideas={visibleIdeas} stale={stale} topics={data.topics} onAction={(idea, action) => { if (action.action === "open" && action.url) window.open(new URL(action.url, window.location.origin).toString(), "_blank", "noopener"); }} onInteraction={(idea, action, label) => recordCardInteraction(idea, action, label)} />
       ) : active ? (
         <section className="radar-workspace">
           {jobInFlight && <span className="radar-working" role="status">Agency is working on this card</span>}
@@ -899,14 +895,14 @@ export function Agency() {
           </div>
         </section>
       ) : (
-        <section className="radar-empty"><strong>{view === "new" ? "No new cards. Ask your coding agent to start Agency." : view === "working" ? "No agents working." : "Nothing done yet."}</strong></section>
+        <section className="radar-empty"><strong>{stale ? "Can’t load this list right now. Retrying…" : view === "new" ? "No new cards. Ask your coding agent to start Agency." : view === "working" ? "No agents working." : "Nothing done yet."}</strong></section>
       )}
 
       {!composer && message && <div className="radar-message" role="status">{message}</div>}
 
       <footer className="radar-footer">
-        <i /> {data.jobs.running ? `${data.jobs.running} jobs running` : data.jobs.queued ? `${data.jobs.queued} queued for your coding agent` : "No queued work"}
-        {data.decisionMetrics.tracked > 0 && <> · you decide in {formatDuration(data.decisionMetrics.medianAcceptedActiveMs)} on average</>}
+        {stale ? <span role="status"><i className="is-stale" /> Can’t refresh right now. Retrying on its own, your card and text stay here.</span> : <><i /> {data.jobs.running ? `${data.jobs.running} jobs running` : data.jobs.queued ? `${data.jobs.queued} queued for your coding agent` : "No queued work"}
+        {data.decisionMetrics.tracked > 0 && <> · you decide in {formatDuration(data.decisionMetrics.medianAcceptedActiveMs)} on average</>}</>}
       </footer>
     </main>
   );

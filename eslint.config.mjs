@@ -36,6 +36,16 @@ const eslintConfig = defineConfig([
       },
     },
   },
+  {
+    // One bad answer from the server must never take a page down.
+    files: ["app/**/*.tsx", "lib/use-json.ts"],
+    rules: {
+      "no-restricted-syntax": ["error", {
+        selector: "CallExpression[callee.property.name='json']",
+        message: "Read the API through lib/fetch-json.ts or lib/use-json.ts.",
+      }],
+    },
+  },
 ]);
 
 export default eslintConfig;

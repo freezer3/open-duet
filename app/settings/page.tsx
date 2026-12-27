@@ -1,47 +1,54 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Topic } from "../../lib/card-cluster";
+import { fetchJson, postJson } from "../../lib/fetch-json";
+import { useJson } from "../../lib/use-json";
 
 type Draft = { id?: string; label: string; hint: string };
 
 export default function SettingsPage() {
-  const [dream, setDream] = useState("");
-  const [savedDream, setSavedDream] = useState("");
-  const [topics, setTopics] = useState<Topic[]>([]);
+  const [topicsRevision, setTopicsRevision] = useState(0);
+  const state = useJson<{ context: { text: string } | null }>("/api/state?view=working&light=1", "context");
+  const list = useJson<{ topics: Topic[] }>("/api/topics", "topics", topicsRevision);
+  const topics = list.data?.topics ?? [];
+  // null = untouched, so the box shows what is saved.
+  const [dreamDraft, setDreamDraft] = useState<string | null>(null);
+  const [justSavedDream, setJustSavedDream] = useState<string | null>(null);
+  const savedDream = justSavedDream ?? state.data?.context?.text ?? "";
+  const dream = dreamDraft ?? savedDream;
   const [editing, setEditing] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-  function load() {
-    return Promise.all([
-      fetch("/api/state?view=working&light=1", { cache: "no-store" }).then((r) => r.json()),
-      fetch("/api/topics", { cache: "no-store" }).then((r) => r.json()),
-    ]).then(([state, list]) => {
-      const text = state.context?.text ?? "";
-      setDream(text); setSavedDream(text); setTopics(list.topics ?? []);
-    });
+  async function save(write: () => Promise<unknown>) {
+    setBusy(true);
+    setError("");
+    try {
+      await write();
+      return true;
+    } catch {
+      setError("That was not saved. What you typed is still here. Try again in a moment.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
   }
-  useEffect(() => { void load(); }, []);
-
   async function saveDream() {
     const text = dream.trim();
     if (!text || text === savedDream.trim()) return;
-    setBusy(true);
-    await fetch("/api/context", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }) });
-    setSavedDream(text); setBusy(false);
+    if (await save(() => postJson<{ ok: boolean }>("/api/context", "ok", { text }))) setJustSavedDream(text);
   }
   async function saveTopic() {
     if (!editing || !editing.label.trim()) return;
-    setBusy(true);
-    await fetch("/api/topics", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(editing) });
-    setEditing(null); await load(); setBusy(false);
+    if (!await save(() => postJson<{ ok: boolean }>("/api/topics", "ok", editing))) return;
+    setEditing(null);
+    setTopicsRevision((current) => current + 1);
   }
   async function removeTopic(id: string) {
     if (!window.confirm("Remove this topic? Its cards stay and show under All until they are refiled.")) return;
-    setBusy(true);
-    await fetch(`/api/topics?id=${encodeURIComponent(id)}`, { method: "DELETE" });
-    await load(); setBusy(false);
+    if (await save(() => fetchJson<{ ok: boolean }>(`/api/topics?id=${encodeURIComponent(id)}`, "ok", { method: "DELETE" }))) setTopicsRevision((current) => current + 1);
   }
 
   const dreamChanged = dream.trim() !== savedDream.trim();
@@ -52,13 +59,15 @@ export default function SettingsPage() {
         <h1 className="settings-title">Settings</h1>
         <span />
       </header>
+      {(state.failed || list.failed) && <p className="stats-loading" role="status">Can’t load your settings right now. Retrying…</p>}
+      {error && <p className="radar-task-error" role="alert">{error}</p>}
 
       <section className="settings-block">
         <div className="settings-head">
           <h2>My dream</h2>
           <p>Your goals and priorities. Your coding agent reads this before finding ideas and keeps its private profile up to date. Edit it whenever your priorities change.</p>
         </div>
-        <textarea className="settings-dream" value={dream} onChange={(event) => setDream(event.target.value)} placeholder="What you are aiming at, what to keep monitoring, what to leave alone." />
+        <textarea className="settings-dream" value={dream} disabled={!state.data} onChange={(event) => setDreamDraft(event.target.value)} placeholder="What you are aiming at, what to keep monitoring, what to leave alone." />
         <div className="settings-actions">
           <button className="is-dark" disabled={!dreamChanged || busy} onClick={() => void saveDream()}>{dreamChanged ? "Save dream" : "Saved"}</button>
         </div>

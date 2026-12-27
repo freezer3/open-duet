@@ -30,7 +30,7 @@ a { color: inherit; text-decoration: none; }
 
 /* Shell */
 .radar-shell { width: min(100%, 980px); height: 100dvh; min-height: 0; display: flex; flex-direction: column; margin: 0 auto; overflow: hidden; padding: 14px 20px 12px; gap: 10px; }
-.radar-loading { min-height: 100vh; display: grid; place-items: center; color: var(--ink-3); font-weight: 600; }
+.radar-loading { min-height: 100vh; display: grid; place-items: center; color: var(--ink-2); font-weight: 600; }
 
 /* Filters: sort + kind. Chip row; docked panel on wide screens. */
 .radar-clusters { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -155,10 +155,12 @@ li.is-open .radar-done-row { border-color: var(--line-2); border-bottom-left-rad
 /* Footer: one quiet line */
 footer.radar-footer { flex: 0 0 auto; display: flex; justify-content: center; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--ink-3); font-size: .72rem; font-weight: 500; text-align: center; }
 footer.radar-footer i { width: 6px; height: 6px; margin-right: 4px; border-radius: 50%; background: var(--ok); }
+footer.radar-footer span { color: var(--ink-2); text-wrap: balance; }
+footer.radar-footer i.is-stale { display: inline-block; vertical-align: middle; background: #d08700; }
 
 /* Stats page */
 .stats-shell { height: 100dvh; overflow: auto; width: min(100%, 980px); margin: 0 auto; padding: 18px 20px 60px; }
-.stats-loading { color: var(--ink-3); font-weight: 600; }
+.stats-loading { margin: 0 0 12px; color: var(--ink-2); font-weight: 600; }
 .stats-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 22px; }
 .stats-back { color: var(--ink-2); font-size: .84rem; font-weight: 600; }
 .stats-back:hover { color: var(--ink); }
