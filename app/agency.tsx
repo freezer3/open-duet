@@ -65,7 +65,20 @@ type CardAction = {
   label?: string;
   prompt?: string;
   url?: string;
+  note?: string;
 };
+
+// Editable parts of a card (a draft in a textarea, a select for a missing detail) carry
+// data-radar-field="<name>". Their current values travel with the clicked action, so the
+// agent acts on what the user sees and edited, not on the original card text.
+function cardFieldValues(root: ShadowRoot): string {
+  return Array.from(root.querySelectorAll<HTMLElement>("[data-radar-field]"), (field) => {
+    const value = field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement || field instanceof HTMLSelectElement
+      ? field.value
+      : field.innerText;
+    return `[${field.dataset.radarField}]\n${value.trim()}`;
+  }).join("\n\n");
+}
 
 type AttentionTracker = {
   id: number;
@@ -211,6 +224,7 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
         label: (target.getAttribute("aria-label") || target.textContent || "").trim(),
         prompt: target.dataset.radarPrompt || "",
         url: target.dataset.radarUrl || "",
+        note: cardFieldValues(root),
       });
     };
     root.addEventListener("click", click);
@@ -573,7 +587,7 @@ export function Agency() {
         if (url.protocol === "http:" || url.protocol === "https:") window.open(url.href, "_blank", "noopener,noreferrer");
         return;
       }
-      void sendToAgent(active, payload.action, label, prompt);
+      void sendToAgent(active, payload.action, label, prompt, payload.note?.slice(0, 20000) || "");
   }, [active, recordCardInteraction, sendToAgent]);
 
   const submitFeedback = useCallback(async () => {
