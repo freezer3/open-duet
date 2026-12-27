@@ -47,8 +47,11 @@ export async function POST(request: Request) {
     return Response.json({ ok: true, status });
   }
   const cardContext = JSON.stringify({ idea, click: { action: payload.action, label, instruction, note } });
-  const job = await db.prepare("INSERT INTO agent_jobs (idea_id, action, button_label, instruction, user_feedback, card_context) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")
-    .bind(payload.id, payload.action, label, instruction, note, cardContext).first();
-  await db.batch(decisionUpdates);
-  return Response.json({ ok: true, jobId: job?.id, status });
+  // One transaction: a failed write must not leave a queued job without its decision.
+  const [job] = await db.batch<{ id: number }>([
+    db.prepare("INSERT INTO agent_jobs (idea_id, action, button_label, instruction, user_feedback, card_context) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")
+      .bind(payload.id, payload.action, label, instruction, note, cardContext),
+    ...decisionUpdates,
+  ]);
+  return Response.json({ ok: true, jobId: job.results[0]?.id, status });
 }

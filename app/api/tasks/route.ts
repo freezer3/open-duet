@@ -46,18 +46,21 @@ export async function POST(request: Request) {
     generalContext: context || latestContext?.text || "",
     source: "Agency New Task",
   });
-  const idea = await db.prepare("INSERT INTO ideas (project, category, headline, why_matters, impact, finished_work, primary_action, secondary_action, external_action, card_html, agent_context, score, rise_reach, rise_impact, rise_strategic_fit, rise_ease, source_label, source_url, agent_name, preview_kind, preview_title, preview_body, preview_asset, dedupe_key, status) VALUES ('Agency', 'Quick task', ?, '', '', '', '', '', '', ?, ?, 0, 0, 0, 0, 0, 'User-created task', '', 'Agency · Task Runner', 'html', '', '', '', ?, 'working') RETURNING id, project, category, headline, card_html AS cardHtml, agent_context AS agentContext, source_label AS sourceLabel, source_url AS sourceUrl, dedupe_key AS dedupeKey")
-    .bind(headline, taskCard(task), agentContext, taskKey).first();
-  if (!idea?.id) return Response.json({ error: "Task card could not be created." }, { status: 500 });
-
+  const cardHtml = taskCard(task);
   const cardContext = JSON.stringify({
-    idea,
+    idea: { id: 0, project: "Agency", category: "Quick task", headline, cardHtml, agentContext, sourceLabel: "User-created task", sourceUrl: "", dedupeKey: taskKey },
     task: { request: task, generalContext: context || latestContext?.text || "", source: "New Task" },
     click: { action: "task", label: "New Task", instruction: task, note: "" },
   });
-  const job = await db.prepare("INSERT INTO agent_jobs (idea_id, action, button_label, instruction, user_feedback, card_context) VALUES (?, 'task', 'New Task', ?, '', ?) RETURNING id")
-    .bind(idea.id, task, cardContext).first();
+  // One transaction: a failed write must not leave a Working card that no job will ever finish.
+  const [, created] = await db.batch<{ id: number; ideaId: number }>([
+    db.prepare("INSERT INTO ideas (project, category, headline, why_matters, impact, finished_work, primary_action, secondary_action, external_action, card_html, agent_context, score, rise_reach, rise_impact, rise_strategic_fit, rise_ease, source_label, source_url, agent_name, preview_kind, preview_title, preview_body, preview_asset, dedupe_key, status) VALUES ('Agency', 'Quick task', ?, '', '', '', '', '', '', ?, ?, 0, 0, 0, 0, 0, 'User-created task', '', 'Agency · Task Runner', 'html', '', '', '', ?, 'working')")
+      .bind(headline, cardHtml, agentContext, taskKey),
+    db.prepare("INSERT INTO agent_jobs (idea_id, action, button_label, instruction, user_feedback, card_context) SELECT id, 'task', 'New Task', ?, '', json_set(?, '$.idea.id', id) FROM ideas WHERE dedupe_key = ? RETURNING id, idea_id AS ideaId")
+      .bind(task, cardContext, taskKey),
+  ]);
+  const job = created.results[0];
   if (!job?.id) return Response.json({ error: "Task could not be queued." }, { status: 500 });
 
-  return Response.json({ ok: true, ideaId: idea.id, jobId: job.id }, { status: 201 });
+  return Response.json({ ok: true, ideaId: job.ideaId, jobId: job.id }, { status: 201 });
 }
