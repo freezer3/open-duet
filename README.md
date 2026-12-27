@@ -47,7 +47,33 @@ Both servers use the same database, so run only one of them at a time.
 
 Keep the app on loopback. This is a trusted single-user app with unauthenticated routes, not a
 multi-user service. Do not expose it with `0.0.0.0` or a public tunnel. Only ingest trusted agent
-content. A private repository does not protect an exposed server.
+content. A private repository does not protect an exposed server. To reach it from your phone, use the
+gate below.
+
+### Use it on your phone
+
+The built app can take requests from your own [Tailscale](https://tailscale.com) network on a second
+loopback port, `127.0.0.1:3101`. That port is off until you set both values:
+
+```sh
+AGENCY_REMOTE_ORIGIN=https://<machine>.<tailnet>.ts.net \
+AGENCY_REMOTE_USER=<your Tailscale login> \
+npm run serve -- --host localhost --port 3100 --strictPort
+
+tailscale serve --bg --https=443 http://127.0.0.1:3101
+```
+
+Point `tailscale serve` at 3101, never at 3100, and never use `tailscale funnel`. The gate only lets in
+the login you named (`serve` writes the identity header and removes any copy a caller sent), only
+under that address, and only from the app's own page. Another website open on the phone cannot read or
+decide cards. A remote request never counts as a local agent, so `x-radar-local-agent` does nothing
+there. `AGENCY_REMOTE_PORT` changes the port. Port 3100 works as before, without the gate.
+
+On a computer whose own network must stay untouched, run a separate node:
+`tailscaled --tun=userspace-networking --statedir=<dir> --socket=<dir>/s`, then add
+`--socket=<dir>/s` to the `tailscale` commands.
+
+On the iPhone open the address in Safari and choose Share, Add to Home Screen.
 
 ### Install the one skill
 
