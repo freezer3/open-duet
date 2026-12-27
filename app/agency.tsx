@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cardDraftKey, keepSelectedCard, nextCardAfterRemoval } from "../lib/card-focus";
 import { cardShortcut } from "../lib/card-shortcut";
 import { clusterForCard, type Topic } from "../lib/card-cluster";
-import { dropDrafts, readDraft, useDraft, writeDraft } from "../lib/drafts";
+import { dropDrafts, hasDrafts, markDraftSent, readDraft, useDraft, useDraftMaybeSent, writeDraft } from "../lib/drafts";
 import { ApiError, fetchJson, postJson, RETRY_MS } from "../lib/fetch-json";
 import { compareByImpact, impactPoints } from "../lib/rise";
 import { MAX_TASK_LENGTH, submitNewTask } from "../lib/task-submission";
@@ -153,6 +153,13 @@ type SortMode = { key: SortKey; dir: "desc" | "asc" };
 const SORT_KEY = "radar-sort-v2";
 const DEFAULT_SORT: SortMode = { key: "score", dir: "desc" };
 const SENDING = "Sending…";
+const MAYBE_SENT = "This may already be sent. Check Working before you send it again.";
+// After a decision the next card slides under the finger: a second tap there is not a decision about it.
+const TAP_REST_MS = 700;
+// Screens for fingers get bigger fields and let long content wrap. iOS zooms the page on any field under 16px.
+const CARD_TOUCH_CSS = "@media (pointer:coarse){input,textarea,select,[contenteditable]{font-size:max(16px,1em)!important}select:not([multiple]){appearance:none;min-height:44px;padding-right:32px!important;background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' fill='none' stroke='%23777' stroke-width='1.6'/%3E%3C/svg%3E\")!important;background-repeat:no-repeat!important;background-position:right 12px center!important;background-size:12px!important}summary{padding-block:11px}}@media (max-width:640px){:host{overflow-wrap:break-word}input,textarea,select{max-width:100%!important}img,svg,video{max-width:100%;height:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere}table{display:block;max-width:100%;overflow-x:auto}}";
+
+const isTouch = () => typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 
 function readSortMode(): SortMode {
   try {
@@ -195,7 +202,7 @@ function summarizeJobResult(result: string) {
   return `${clipped.slice(0, lastSpace > 120 ? lastSpace : 177)}…`;
 }
 
-function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; actionable: boolean; onAction: (action: CardAction) => void; onInteraction: (action: string, label: string) => void }) {
+function AgentCard({ idea, actionable, onAction, onInteraction, onMoved }: { idea: Idea; actionable: boolean; onAction: (action: CardAction) => void; onInteraction: (action: string, label: string) => void; onMoved?: () => void }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const renderedCardIdRef = useRef<number | null>(null);
   const renderedVersionRef = useRef(0);
@@ -214,7 +221,7 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
     const detailsState = renderedCardIdRef.current === idea.id
       ? new Map(Array.from(root.querySelectorAll("details"), (detail) => [detail.querySelector("summary")?.textContent, detail.open]))
       : new Map();
-    root.innerHTML = `<style>:host{display:block;font-family:inherit}*{box-sizing:border-box}[data-radar-action]{min-height:44px;cursor:pointer}[data-radar-action="open"]{display:inline-flex!important;align-items:center;gap:.38em}[data-radar-action="open"]::after{content:"↗";font-size:.8em;line-height:1;opacity:.68;transform:translateY(-.08em)}</style>${idea.cardHtml}`;
+    root.innerHTML = `<style>:host{display:block;font-family:inherit}*{box-sizing:border-box}[data-radar-action]{min-height:44px;cursor:pointer}[data-radar-action="open"]{display:inline-flex!important;align-items:center;gap:.38em}[data-radar-action="open"]::after{content:"↗";font-size:.8em;line-height:1;opacity:.68;transform:translateY(-.08em)}${CARD_TOUCH_CSS}</style>${idea.cardHtml}`;
     root.querySelectorAll('[data-radar-action="change"], [data-radar-action="no"]').forEach((button) => button.remove());
     root.querySelectorAll("details").forEach((detail) => {
       const open = detailsState.get(detail.querySelector("summary")?.textContent);
@@ -230,6 +237,7 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
       if (hasValue(field)) field.value = draft;
       else field.innerText = draft;
     });
+    if (renderedCardIdRef.current !== idea.id) host.scrollTop = 0;
     renderedCardIdRef.current = idea.id;
     renderedVersionRef.current = idea.version;
     root.querySelectorAll<HTMLElement>('[data-radar-action="open"]').forEach((button) => {
@@ -268,11 +276,15 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
     };
     root.addEventListener("click", click);
     root.addEventListener("input", input);
+    // A picture that loads late pushes the buttons below it down.
+    const moved = new ResizeObserver(() => onMoved?.());
+    for (const part of root.children) moved.observe(part);
     return () => {
+      moved.disconnect();
       root.removeEventListener("input", input);
       root.removeEventListener("click", click);
     };
-  }, [actionable, idea.id, idea.version, idea.cardHtml, idea.jobOutcome]);
+  }, [actionable, idea.id, idea.version, idea.cardHtml, idea.jobOutcome, onMoved]);
 
   return (
     <div className="radar-agent-card">
@@ -305,7 +317,7 @@ function DoneCard({ idea, onAction, onInteraction }: { idea: Idea; onAction: (ac
   return <p className="radar-done-empty">{failed ? "Can’t load this card right now. Retrying…" : "Loading card…"}</p>;
 }
 
-function DoneList({ ideas, stale, topics, onAction, onInteraction }: { ideas: Idea[]; stale: boolean; topics: Topic[]; onAction: (idea: Idea, action: CardAction) => void; onInteraction: (idea: Idea, action: string, label: string) => void }) {
+function DoneList({ ideas, stale, loading, topics, onAction, onInteraction }: { ideas: Idea[]; stale: boolean; loading: boolean; topics: Topic[]; onAction: (idea: Idea, action: CardAction) => void; onInteraction: (idea: Idea, action: string, label: string) => void }) {
   const [day, setDay] = useState<string>("all");
   const [openId, setOpenId] = useState<number | null>(null);
   const groups = useMemo(() => {
@@ -354,7 +366,7 @@ function DoneList({ ideas, stale, topics, onAction, onInteraction }: { ideas: Id
             </ul>
           </section>
         ))}
-        {!shown.length && <p className="radar-done-empty">{stale ? "Can’t load this list right now. Retrying…" : "Nothing done on that day."}</p>}
+        {!shown.length && <p className="radar-done-empty">{stale ? "Can’t load this list right now. Retrying…" : loading ? "Loading…" : "Nothing done on that day."}</p>}
       </div>
     </section>
   );
@@ -382,7 +394,9 @@ export function Agency() {
   const taskSubmittingRef = useRef(false);
   const [composerError, setComposerError] = useState("");
   const [sendingIds, setSendingIds] = useState<number[]>([]);
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState<string | { problem: string }>("");
+  // The lane the loaded cards belong to: until it matches the lane on screen, "empty" is not known yet.
+  const [loadedView, setLoadedView] = useState<Idea["status"] | null>(null);
   const [loading, setLoading] = useState(true);
   // The last refresh failed: everything on screen stays, the poll keeps trying.
   const [stale, setStale] = useState(false);
@@ -393,6 +407,8 @@ export function Agency() {
   useEffect(() => { viewRef.current = view; composerRef.current = composer; }, [view, composer]);
   const unsettledRef = useRef<UnsettledClick | null>(null);
   const sendingRef = useRef(new Set<number>());
+  const tapRestUntilRef = useRef(0);
+  const taskMaybeSent = useDraftMaybeSent("task");
   const [, setLiveDecision] = useState({ key: "", activeMs: 0 });
   const liveDecisionByCardRef = useRef<Record<string, number>>({});
   const attentionTrackerRef = useRef<AttentionTracker | null>(null);
@@ -401,6 +417,9 @@ export function Agency() {
   const deepLinkHandledRef = useRef(false);
 
   const selectIdea = useCallback((idea: Idea | null) => {
+    const shown = selectedIdeaRef.current;
+    const revised = idea !== null && idea.id === shown?.id && idea.version !== shown.version;
+    if (revised && isTouch()) setMessage("This card was just updated. Read it again before you decide.");
     selectedIdeaRef.current = idea;
     setSelectedIdea(idea);
   }, []);
@@ -439,14 +458,19 @@ export function Agency() {
       const requested = next.ideas.find((idea) => idea.id === requestedId);
       if (requested) {
         setData(next);
+        setLoadedView(targetView);
         setView(requested.status);
         selectIdea(requested);
         setLoading(false);
         return;
       }
+      // An app started from the Home Screen has no ?card=, so it opens where text is waiting.
+      if (isTouch()) selectedIdeaRef.current = ideasForView(next.ideas, targetView, sortRef.current)
+        .find((idea) => readDraft(noteKey(idea)) || hasDrafts(fieldKeyStart(idea.id, idea.version))) ?? null;
     }
     const visible = ideasForView(next.ideas, targetView, sortRef.current).filter((idea) => idea.id !== selection?.excludeId);
     setData(next);
+    setLoadedView(targetView);
     const preferred = selection?.preferred;
     const anchor = selection ? visible.find((idea) => idea.id === preferred?.id) ?? null : selectedIdeaRef.current;
     selectIdea(keepSelectedCard(anchor, visible, next.ideas));
@@ -461,7 +485,7 @@ export function Agency() {
     if (current && (current.status !== "working" || unsettled.target.status === "working")) return;
     unsettledRef.current = null;
     if (unsettled.refused) {
-      setMessage(`Nothing sent: “${unsettled.target.headline}” already has a decision. Your text is still here.`);
+      setMessage({ problem: `Nothing sent: “${unsettled.target.headline}” already has a decision. Your text is still here.` });
       return;
     }
     dropDrafts(fieldKeyStart(unsettled.target.id));
@@ -481,13 +505,22 @@ export function Agency() {
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
+    let run = 0;
     const refresh = async () => {
+      window.clearTimeout(timer);
+      const thisRun = ++run;
       await load();
-      if (!cancelled) timer = window.setTimeout(refresh, document.hidden ? 30000 : staleRef.current ? RETRY_MS : 10000);
+      if (!cancelled && thisRun === run) timer = window.setTimeout(refresh, document.hidden ? 30000 : staleRef.current ? RETRY_MS : 10000);
     };
+    // A phone freezes timers and drops connections in the background, so coming back reads at once.
+    const wake = () => { if (!document.hidden) void refresh(); };
     timer = window.setTimeout(refresh, 0);
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", wake);
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", wake);
       window.clearTimeout(timer);
     };
   }, [load]);
@@ -514,11 +547,20 @@ export function Agency() {
     setMessage("");
   }
   const laneCounts = data.laneCounts;
+  const laneLoading = loadedView !== view;
   const active = selectedIdea;
   const selectedIndex = active === null ? -1 : visibleIdeas.findIndex((idea) => idea.id === active.id);
   const activeIndex = selectedIndex >= 0 ? selectedIndex : 0;
   const latestSelected = active ? data.ideas.find((idea) => idea.id === active.id) : undefined;
   const feedback = useDraft(active ? noteKey(active) : "") ?? "";
+  const noteMaybeSent = useDraftMaybeSent(active ? noteKey(active) : "");
+  const noteBoxRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const box = noteBoxRef.current;
+    if (!box) return;
+    box.style.height = "";
+    if (feedback) box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
+  }, [feedback, active?.id]);
   const sending = active !== null && sendingIds.includes(active.id);
   const activeLiveState = latestSelected ?? active;
   const activeJob = activeLiveState?.jobId ? {
@@ -529,6 +571,12 @@ export function Agency() {
     label: activeLiveState.jobLabel?.trim() ?? "",
   } : null;
   const jobInFlight = activeJob?.status === "queued" || activeJob?.status === "running";
+  // On touch a decision waits a moment after anything that puts something else under the finger:
+  // another card, new text on this one, a notice or a late picture that moves its buttons, a closed composer.
+  const restTaps = useCallback(() => {
+    if (isTouch()) tapRestUntilRef.current = Date.now() + TAP_REST_MS;
+  }, []);
+  useLayoutEffect(restTaps, [restTaps, active?.id, active?.version, view, composer, message, noteMaybeSent, jobInFlight]);
   const attentionIdeaId = active?.id ?? null;
   const attentionIdeaVersion = active?.version ?? null;
   const attentionDecisionAction = active?.decisionAction ?? null;
@@ -607,28 +655,32 @@ export function Agency() {
   }, [takePendingActiveMs]);
 
   const sendToAgent = useCallback(async (target: Idea, action: "do" | "change" | "no", label: string, prompt = "", note = "") => {
-    if (sendingRef.current.has(target.id)) return false;
+    if (sendingRef.current.has(target.id) || Date.now() < tapRestUntilRef.current) return false;
     sendingRef.current.add(target.id);
     setSendingIds([...sendingRef.current]);
     if (unsettledRef.current?.target.id === target.id) unsettledRef.current = null;
-    const sendingNotice = window.setTimeout(() => setMessage(SENDING), 400);
+    const sendingNotice = window.setTimeout(() => setMessage(SENDING), isTouch() ? 0 : 400);
     const clickedView = viewRef.current;
     const fromNoteBox = action === "change" && note !== "";
     const activeMs = takePendingActiveMs(target.id, target.version);
+    if (fromNoteBox) markDraftSent(noteKey(target), true);
     try {
       await postJson<{ ok: boolean }>("/api/ideas/action", "ok", { id: target.id, version: target.version, status: target.status, action, label, prompt, note, activeMs });
     } catch (error) {
       const tracker = attentionTrackerRef.current;
       if (tracker?.id === target.id && tracker.version === target.version) tracker.pendingActiveMs += activeMs;
       const status = error instanceof ApiError ? error.status : null;
+      if (fromNoteBox && status !== null) markDraftSent(noteKey(target), false);
       const about = selectedIdeaRef.current?.id === target.id ? "" : `“${target.headline}”: `;
-      setMessage(about + (status === 409
+      const problem = about + (status === 409
         ? "Nothing sent. Check the current card and try again. Your draft is saved."
         : status === null
           ? action === "no"
             ? "Could not confirm the skip. If the card stays here, skip it again."
             : "Could not confirm that. Your text is still here; check that the card is not already in Working before you send it again."
-          : "That did not reach the agent. Try once more. Your text is still here."));
+          : "That did not reach the agent. Try once more. Your text is still here.");
+      // On a phone the warning at the text box already says this, and there is no room to say it twice.
+      setMessage(isTouch() && fromNoteBox && status === null && !about ? "" : { problem });
       // A click racing a revision is not approval for the new action: refresh
       // the card and never replay the click. Not awaited, because a server that
       // hangs must not keep the text box locked.
@@ -653,7 +705,8 @@ export function Agency() {
       await load(viewRef.current);
       return true;
     }
-    setMessage("");
+    const comment = !fromNoteBox && readDraft(noteKey(target))?.trim() ? " Your typed comment was not sent." : "";
+    setMessage(isTouch() ? `${action === "no" ? "Skipped" : "Sent"}: ${target.headline}${comment && `.${comment}`}` : "");
     if (fromNoteBox && document.activeElement instanceof HTMLElement) document.activeElement.blur();
     const targetView = action === "no" ? clickedView : "new";
     const preferred = targetView === clickedView ? nextSelection : null;
@@ -745,6 +798,7 @@ export function Agency() {
     setComposerError("");
     try {
       if (composer === "task") {
+        markDraftSent("task", true);
         const { jobId } = await submitNewTask(task);
         const newIdeas = ideasForView(data.ideas, "new", sort);
         const filtered = newIdeas.filter((idea) => cluster === "all" || clusterForCard(idea, data.topics) === cluster);
@@ -768,11 +822,12 @@ export function Agency() {
         await load();
       }
     } catch (error) {
+      if (composer === "task" && error instanceof ApiError && error.status !== null) markDraftSent("task", false);
       const problem = error instanceof ApiError && error.status === null
         ? "Could not confirm delivery. Your draft is still here; check Working before sending again."
         : error instanceof Error ? error.message : "Could not send. Your draft is still here.";
       setComposerError(problem);
-      if (composer === "task" && !composerRef.current) setMessage(`Your new task was not sent, open New task to see it. ${problem}`);
+      if (composer === "task" && !composerRef.current) setMessage({ problem: `Your new task was not sent, open New task to see it. ${problem}` });
     } finally {
       taskSubmittingRef.current = false;
       setTaskSubmitting(false);
@@ -792,9 +847,10 @@ export function Agency() {
   function selectView(next: "new" | "working" | "done") {
     setComposer(null);
     recordCardInteraction(active, "lane", next);
+    setMessage("");
+    if (next === view) return; // the way back from New task: the card stays
     setView(next);
     selectIdea(null);
-    setMessage("");
   }
 
   function updateFeedback(value: string) {
@@ -855,6 +911,7 @@ export function Agency() {
         <div className="radar-side-actions">
           <button className={`radar-tell${composer ? " is-open" : ""}`} disabled={taskSubmitting} onClick={() => (composer ? setComposer(null) : openNewTask())}>New task</button>
           <Link className="radar-settings-link" href="/settings">Settings</Link>
+          <Link className="radar-settings-link radar-phone-only" href="/stats">Stats</Link>
         </div>
         <div className="radar-sort" role="group" aria-label="Sort">
           {([["newest", "Newest"], ["score", "Score"], ["effort", "Effort"]] as const).map(([key, label]) => {
@@ -876,10 +933,10 @@ export function Agency() {
             );
           })}
         </div>
-        <button className={cluster === "all" ? "is-active" : ""} onClick={() => selectCluster("all")}>All <b>{laneIdeas.length}</b></button>
+        <button className={cluster === "all" ? "is-active" : ""} onClick={() => selectCluster("all")}>All <b>{laneLoading ? "…" : laneIdeas.length}</b></button>
         {data.topics.map((item) => (
           <button key={item.id} className={cluster === item.id ? "is-active" : ""} title={item.hint} onClick={() => selectCluster(item.id)}>
-            {item.label} <b>{clusterCounts[item.id] ?? 0}</b>
+            {item.label} <b>{laneLoading ? "…" : clusterCounts[item.id] ?? 0}</b>
           </button>
         ))}
       </nav>
@@ -890,36 +947,39 @@ export function Agency() {
             <span>New task</span>
             <textarea value={taskDraft} disabled={taskSubmitting} maxLength={MAX_TASK_LENGTH} onChange={(event) => writeDraft("task", event.target.value)} placeholder="One task, in your words. Agency carries your dream with it." />
           </label>
-          {composerError && <p className="radar-task-error" role="alert">{composerError}</p>}
+          {composerError ? <p className="radar-task-error" role="alert">{composerError}</p>
+            : taskMaybeSent && !taskSubmitting && <p className="radar-task-error" role="status">{MAYBE_SENT}</p>}
           <footer>
             <Link className="radar-settings-link" href="/settings">Edit my dream and topics in Settings</Link>
             <button className="is-dark" disabled={taskSubmitting || !taskDraft.trim()} onClick={() => void submitTell()}>{taskSubmitting ? "Sending…" : "Send"}</button>
           </footer>
         </section>
       ) : view === "done" ? (
-        <DoneList ideas={visibleIdeas} stale={stale} topics={data.topics} onAction={(idea, action) => { if (action.action === "open" && action.url) window.open(new URL(action.url, window.location.origin).toString(), "_blank", "noopener"); }} onInteraction={(idea, action, label) => recordCardInteraction(idea, action, label)} />
+        <DoneList ideas={visibleIdeas} stale={stale} loading={laneLoading} topics={data.topics} onAction={(idea, action) => { if (action.action === "open" && action.url) window.open(new URL(action.url, window.location.origin).toString(), "_blank", "noopener"); }} onInteraction={(idea, action, label) => recordCardInteraction(idea, action, label)} />
       ) : active ? (
         <section className="radar-workspace">
           {jobInFlight && <span className="radar-working" role="status">Agency is working on this card</span>}
-          <section className="radar-card-host">
-            <AgentCard idea={active} actionable={!jobInFlight} onAction={handleCardAction} onInteraction={(action, label) => recordCardInteraction(active, action, label)} />
+          <section className={`radar-card-host${sending ? " is-sending" : ""}`}>
+            <AgentCard idea={active} actionable={!jobInFlight} onMoved={restTaps} onAction={handleCardAction} onInteraction={(action, label) => recordCardInteraction(active, action, label)} />
           </section>
 
+          {noteMaybeSent && !sending && <p className="radar-maybe-sent" role="status">{MAYBE_SENT}</p>}
           <section className="radar-inline-change">
             <textarea
+              ref={noteBoxRef}
               aria-label="Change this card"
               value={feedback}
               rows={1}
               readOnly={jobInFlight || sending}
-              onChange={(event) => { updateFeedback(event.target.value); event.target.style.height = "auto"; event.target.style.height = `${Math.min(event.target.scrollHeight, 180)}px`; }}
+              onChange={(event) => { updateFeedback(event.target.value); }}
               onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isTouch()) return;
                 event.preventDefault();
                 submitFeedback();
               }}
               placeholder={sending ? "Sending…" : jobInFlight
                 ? "Agency is already changing this card."
-                : "Add context or say what to change… Enter to start typing, Enter sends, Shift+Enter adds a line"}
+                : isTouch() ? "Say what to change…" : "Add context or say what to change… Enter to start typing, Enter sends, Shift+Enter adds a line"}
             />
             <div className="radar-inline-actions">
               <button
@@ -929,7 +989,7 @@ export function Agency() {
                 aria-label="Skip this card"
                 data-shortcut-hint="Skip · S"
                 onClick={() => submitSkip()}
-              ><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" fill="none"/></svg></button>
+              ><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" fill="none"/></svg><span className="radar-phone-only">Skip</span></button>
               <button
                 className="is-improve radar-shortcut-hint"
                 disabled={jobInFlight || sending}
@@ -950,18 +1010,18 @@ export function Agency() {
 
           <div className="radar-next">
             <button className="radar-shortcut-hint" data-shortcut-hint="Previous card · ←" data-shortcut-side="start" aria-keyshortcuts="ArrowLeft" onClick={() => move(-1)} aria-label="Previous card">← Back</button>
-            <span>{selectedIndex >= 0 ? `${activeIndex + 1} of ${visibleIdeas.length}` : `Pinned · ${visibleIdeas.length} ${view}`}</span>
+            <span>{selectedIndex >= 0 ? `${activeIndex + 1} of ${visibleIdeas.length}` : `Pinned · ${visibleIdeas.length} ${view}`}<span className="radar-phone-only"> · score {impactPoints(active)} · {formatDuration(active.decisionEstimateMs)}</span></span>
             <button className="radar-shortcut-hint" data-shortcut-hint="Next card · →" aria-keyshortcuts="ArrowRight" onClick={() => move(1)} aria-label="Next card">Next →</button>
           </div>
         </section>
       ) : (
-        <section className="radar-empty"><strong>{stale ? "Can’t load this list right now. Retrying…" : view === "new" ? "No new cards. Ask your coding agent to start Agency." : view === "working" ? "No agents working." : "Nothing done yet."}</strong></section>
+        <section className="radar-empty"><strong>{stale ? "Can’t load this list right now. Retrying…" : laneLoading || visibleIdeas.length ? "Loading…" : view === "new" ? "No new cards. Ask your coding agent to start Agency." : view === "working" ? "No agents working." : "Nothing done yet."}</strong></section>
       )}
 
-      {!composer && message && <div className="radar-message" role="status">{message}</div>}
+      {!composer && message && <div className={`radar-message${typeof message === "string" ? "" : " is-problem"}`} role="status">{typeof message === "string" ? message : message.problem}</div>}
 
       <footer className="radar-footer">
-        {stale ? <span role="status"><i className="is-stale" /> Can’t refresh right now. Retrying on its own, your card and text stay here.</span> : <><i /> {data.jobs.running ? `${data.jobs.running} jobs running` : data.jobs.queued ? `${data.jobs.queued} queued for your coding agent` : "No queued work"}
+        {stale ? <span role="status"><i className="is-stale" /> <span className="radar-desktop-only">Can’t refresh right now. Retrying on its own, your card and text stay here.</span><span className="radar-phone-only">Reconnecting…</span></span> : <><i /> {data.jobs.running ? `${data.jobs.running} jobs running` : data.jobs.queued ? `${data.jobs.queued} queued for your coding agent` : "No queued work"}
         {data.decisionMetrics.tracked > 0 && <> · you decide in {formatDuration(data.decisionMetrics.medianAcceptedActiveMs)} on average</>}</>}
       </footer>
     </main>

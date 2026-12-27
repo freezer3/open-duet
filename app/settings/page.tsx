@@ -10,6 +10,9 @@ import { useJson } from "../../lib/use-json";
 type Section = "dream" | "topics";
 type Draft = { id?: string; label: string; hint: string };
 
+/** The editor opens under the list, on a phone below the screen. */
+const showEditor = (editor: HTMLElement | null) => editor?.scrollIntoView({ block: "nearest" });
+
 export default function SettingsPage() {
   const [topicsRevision, setTopicsRevision] = useState(0);
   const state = useJson<{ context: { text: string } | null }>("/api/state?view=working&light=1", "context");
@@ -82,6 +85,7 @@ export default function SettingsPage() {
         <textarea className="settings-dream" value={dream} disabled={!state.data} onChange={(event) => writeDraft("dream", event.target.value)} placeholder="What you are aiming at, what to keep monitoring, what to leave alone." />
         {error?.section === "dream" && <p className="radar-task-error" role="alert">{error.text}</p>}
         <div className="settings-actions">
+          {dreamChanged && dreamDraft !== null && <><span role="status">Not saved yet</span><button disabled={busy} onClick={() => { if (window.confirm("Discard what you typed and show the saved text?")) writeDraft("dream", null); }}>Discard edit</button></>}
           <button className="is-dark" disabled={!dreamChanged || busy} onClick={() => void saveDream()}>{dreamChanged ? "Save dream" : "Saved"}</button>
         </div>
       </section>
@@ -107,7 +111,7 @@ export default function SettingsPage() {
         </ul>
         {error?.section === "topics" && <p className="radar-task-error" role="alert">{error.text}</p>}
         {editing ? (
-          <div className="settings-editor">
+          <div className="settings-editor" key={editing.id} ref={showEditor}>
             <label><span>Name</span><input value={editing.label} onChange={(e) => setEditing({ ...editing, label: e.target.value })} placeholder="e.g. Hiring" /></label>
             <label><span>Description</span><input value={editing.hint} onChange={(e) => setEditing({ ...editing, hint: e.target.value })} placeholder="What belongs here" maxLength={120} /></label>
             <div className="settings-actions">

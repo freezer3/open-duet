@@ -17,7 +17,8 @@ test("a good answer comes back parsed", async () => {
 
 test("every unusable answer is one kind of error", async () => {
   await assert.rejects(read(() => new Response(null, { status: 500 })), failsWith(500));
-  await assert.rejects(read(() => new Response("<html>", { status: 502 })), failsWith(502));
+  // A proxy in front of the app cannot say whether the app saved the write.
+  await assert.rejects(read(() => new Response("<html>", { status: 502 })), failsWith(null, /502/));
   await assert.rejects(read(() => Response.json({ error: "Card not found" }, { status: 404 })), failsWith(404, /Card not found/));
   await assert.rejects(read(() => new Response("")), failsWith(null));
   await assert.rejects(read(() => new Response('{"ideas":[{"id":1')), failsWith(null));

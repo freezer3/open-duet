@@ -1,5 +1,7 @@
 export const RETRY_MS = 5_000;
 export const REQUEST_TIMEOUT_MS = 60_000;
+/** Sent by a proxy in front of the app: the app itself may have saved the write. */
+const PROXY_STATUSES = new Set([502, 503, 504]);
 
 /** `status` is null when no usable answer arrived, so a write may still have been saved. */
 export class ApiError extends Error {
@@ -34,7 +36,7 @@ export async function fetchJson<T extends object>(
   } catch { /* reported below with the status */ }
   if (!response.ok) {
     const message = (body as { error?: unknown } | null)?.error;
-    throw new ApiError(typeof message === "string" ? message : `Agency answered with an error (${response.status}).`, response.status);
+    throw new ApiError(typeof message === "string" ? message : `Agency answered with an error (${response.status}).`, PROXY_STATUSES.has(response.status) ? null : response.status);
   }
   if (typeof body !== "object" || body === null || !(requiredKey in body)) {
     throw new ApiError("Agency sent an incomplete answer.", null);
