@@ -87,7 +87,8 @@ access rules or, on macOS, start it as `sandbox-exec -f only-gate.sb tailscaled 
 (allow network-outbound (remote tcp6 "localhost:3101"))
 ```
 
-On the iPhone open the address in Safari and choose Share, Add to Home Screen.
+On the iPhone install Tailscale, sign in with the login you named above and turn it on. Then open the
+address in Safari and choose Share, Add to Home Screen.
 
 ### Install the one skill
 
