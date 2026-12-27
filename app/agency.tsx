@@ -82,6 +82,9 @@ function cardFieldValues(root: ShadowRoot): string {
   }).join("\n\n");
 }
 
+// A click that got no clear yes. Later refreshes tell whether the card has a decision.
+type UnsettledClick = { target: Idea; next: Idea | null; refused: boolean };
+
 type AttentionTracker = {
   id: number;
   version: number;
@@ -132,6 +135,7 @@ type SortKey = "newest" | "score" | "effort";
 type SortMode = { key: SortKey; dir: "desc" | "asc" };
 const SORT_KEY = "radar-sort-v2";
 const DEFAULT_SORT: SortMode = { key: "score", dir: "desc" };
+const SENDING = "Sending…";
 
 function readSortMode(): SortMode {
   try {
@@ -351,7 +355,10 @@ export function Agency() {
   const staleRef = useRef(false);
   // The lane on screen now, for work that finishes after the user moved on.
   const viewRef = useRef(view);
-  useEffect(() => { viewRef.current = view; }, [view]);
+  const composerRef = useRef(composer);
+  useEffect(() => { viewRef.current = view; composerRef.current = composer; }, [view, composer]);
+  const unsettledRef = useRef<UnsettledClick | null>(null);
+  const sendingRef = useRef(new Set<number>());
   const [, setLiveDecision] = useState({ key: "", activeMs: 0 });
   const liveDecisionByCardRef = useRef<Record<string, number>>({});
   const attentionTrackerRef = useRef<AttentionTracker | null>(null);
@@ -369,7 +376,7 @@ export function Agency() {
     setStale(next);
   }, []);
 
-  // Never throws: a failed read only marks the page stale. Returns the state it put on screen, if any.
+  // Never throws: a failed read only marks the page stale.
   const load = useCallback(async (
     targetView: Idea["status"] = view,
     selection?: { preferred: Idea | null; excludeId?: number },
@@ -388,9 +395,9 @@ export function Agency() {
       next = await fetchJson<RadarState>(stateUrl, "ideas");
     } catch {
       if (requestId === loadRequestRef.current) markStale(true);
-      return null;
+      return;
     }
-    if (requestId !== loadRequestRef.current) return null;
+    if (requestId !== loadRequestRef.current) return;
     markStale(false);
     if (!deepLinkHandledRef.current) {
       deepLinkHandledRef.current = true;
@@ -401,7 +408,7 @@ export function Agency() {
         setView(requested.status);
         selectIdea(requested);
         setLoading(false);
-        return next;
+        return;
       }
     }
     const visible = ideasForView(next.ideas, targetView, sortRef.current).filter((idea) => idea.id !== selection?.excludeId);
@@ -409,7 +416,21 @@ export function Agency() {
     const anchor = selection ? selection.preferred : selectedIdeaRef.current;
     selectIdea(keepSelectedCard(anchor, visible, next.ideas));
     setLoading(false);
-    return next;
+    const unsettled = unsettledRef.current;
+    if (!unsettled) return;
+    if (selectedIdeaRef.current?.id !== unsettled.target.id) {
+      unsettledRef.current = null;
+      return;
+    }
+    const current = next.ideas.find((idea) => idea.id === unsettled.target.id);
+    if (current && (current.status !== "working" || unsettled.target.status === "working")) return;
+    unsettledRef.current = null;
+    if (unsettled.refused) {
+      setMessage(`Nothing sent: “${unsettled.target.headline}” already has a decision. Your text is still here.`);
+      return;
+    }
+    if (!current) selectIdea(visible.find((idea) => idea.id === unsettled.next?.id) ?? visible[0] ?? null);
+    setMessage(`Your decision on “${unsettled.target.headline}” is already saved.`);
   }, [markStale, selectIdea, view]);
 
   useEffect(() => {
@@ -546,19 +567,11 @@ export function Agency() {
     }).catch(() => undefined);
   }, [takePendingActiveMs]);
 
-  // After a click without a clear answer: refresh the card, never replay the click.
-  // A decision that was saved after all must not leave the card asking for it again.
-  const recheckCard = useCallback(async (target: Idea) => {
-    const wasOpen = selectedIdeaRef.current?.id === target.id;
-    const latest = await load(viewRef.current);
-    if (!latest || !wasOpen || selectedIdeaRef.current?.id !== target.id) return;
-    const current = latest.ideas.find((idea) => idea.id === target.id);
-    if (current && current.status !== "working") return;
-    if (!current) selectIdea(nextCardAfterRemoval(target.id, ideasForView(latest.ideas, viewRef.current, sortRef.current)));
-    if (target.status !== "working") setMessage(`Your decision on “${target.headline}” is already saved.`);
-  }, [load, selectIdea]);
-
   const sendToAgent = useCallback(async (target: Idea, action: "do" | "change" | "no", label: string, prompt = "", note = "") => {
+    if (sendingRef.current.has(target.id)) return false;
+    sendingRef.current.add(target.id);
+    const sendingNotice = window.setTimeout(() => setMessage(SENDING), 400);
+    const clickedView = viewRef.current;
     const activeMs = takePendingActiveMs(target.id, target.version);
     try {
       await postJson<{ ok: boolean }>("/api/ideas/action", "ok", { id: target.id, version: target.version, status: target.status, action, label, prompt, note, activeMs });
@@ -566,17 +579,31 @@ export function Agency() {
       const tracker = attentionTrackerRef.current;
       if (tracker?.id === target.id && tracker.version === target.version) tracker.pendingActiveMs += activeMs;
       const status = error instanceof ApiError ? error.status : null;
-      setMessage(status === 409
+      const about = selectedIdeaRef.current?.id === target.id ? "" : `“${target.headline}”: `;
+      setMessage(about + (status === 409
         ? "Nothing sent. Check the current card and try again. Your draft is saved."
         : status === null
           ? action === "no"
             ? "Could not confirm the skip. If the card stays here, skip it again."
             : "Could not confirm that. Your text is still here; check that the card is not already in Working before you send it again."
-          : "That did not reach the agent. Try once more. Your text is still here.");
-      // A click racing a revision is not approval for the new action. Not
-      // awaited: a server that hangs must not keep the text box locked.
-      void recheckCard(target);
+          : "That did not reach the agent. Try once more. Your text is still here."));
+      // A click racing a revision is not approval for the new action: refresh
+      // the card and never replay the click. Not awaited, because a server that
+      // hangs must not keep the text box locked.
+      if (selectedIdeaRef.current?.id === target.id) {
+        unsettledRef.current = { target, next: nextCardAfterRemoval(target.id, visibleIdeas), refused: status === 409 };
+      }
+      void load(viewRef.current);
       return false;
+    } finally {
+      window.clearTimeout(sendingNotice);
+      sendingRef.current.delete(target.id);
+    }
+    setMessage((current) => (current === SENDING ? "" : current));
+    if (selectedIdeaRef.current?.id !== target.id || viewRef.current !== clickedView) {
+      // The user moved on while this was being saved: stay where they are.
+      await load(viewRef.current);
+      return true;
     }
     setMessage("");
     const targetView = action === "no" ? view : "new";
@@ -587,7 +614,7 @@ export function Agency() {
     selectIdea(nextSelection);
     await load(targetView, { preferred: nextSelection, excludeId: target.id });
     return true;
-  }, [data.ideas, load, recheckCard, selectIdea, takePendingActiveMs, view, visibleIdeas]);
+  }, [data.ideas, load, selectIdea, takePendingActiveMs, view, visibleIdeas]);
 
   const handleCardAction = useCallback((payload: CardAction) => {
       if (!active) return;
@@ -715,12 +742,17 @@ export function Agency() {
         const filtered = newIdeas.filter((idea) => cluster === "all" || clusterForCard(idea, data.topics) === cluster);
         const candidates = filtered.length ? filtered : newIdeas;
         const next = active ? nextCardAfterRemoval(active.id, candidates) ?? candidates[0] ?? null : candidates[0] ?? null;
-        if (!filtered.length) setCluster("all");
         setTaskDraft("");
+        setMessage(`Task queued · #${jobId}. You can keep reviewing.`);
+        if (composerRef.current !== "task") {
+          // The user moved on while this was being saved: stay where they are.
+          void load(viewRef.current);
+          return;
+        }
+        if (!filtered.length) setCluster("all");
         setComposer(null);
         setView("new");
         selectIdea(next);
-        setMessage(`Task queued · #${jobId}. You can keep reviewing.`);
         void load("new", { preferred: next });
       } else {
         await postJson<{ ok: boolean }>("/api/context", "ok", { text: dream });
@@ -728,9 +760,11 @@ export function Agency() {
         await load();
       }
     } catch (error) {
-      setComposerError(error instanceof ApiError && error.status === null
+      const problem = error instanceof ApiError && error.status === null
         ? "Could not confirm delivery. Your draft is still here; check Working before sending again."
-        : error instanceof Error ? error.message : "Could not send. Your draft is still here.");
+        : error instanceof Error ? error.message : "Could not send. Your draft is still here.";
+      setComposerError(problem);
+      if (composer === "task" && !composerRef.current) setMessage(`Your new task was not sent, open New task to see it. ${problem}`);
     } finally {
       taskSubmittingRef.current = false;
       setTaskSubmitting(false);
@@ -764,7 +798,6 @@ export function Agency() {
   function openNewTask() {
     recordCardInteraction(active, "new_task", "New Task");
     setMessage("");
-    setComposerError("");
     setContextDraft(data.context?.text ?? "");
     setComposer("task");
   }

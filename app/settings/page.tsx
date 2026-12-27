@@ -31,7 +31,13 @@ export default function SettingsPage() {
       return true;
     } catch (failure) {
       const refused = failure instanceof ApiError && failure.status !== null && failure.status < 500;
-      setError({ section, text: refused ? `That was not saved. ${failure.message}` : "That was not saved. What you typed is still here. Try again in a moment." });
+      const unclear = failure instanceof ApiError && failure.status === null;
+      setError({
+        section,
+        text: refused ? `That was not saved. ${failure.message}`
+          : unclear ? "Could not confirm that it was saved. What you typed is still here. Try again in a moment."
+            : "That was not saved. What you typed is still here. Try again in a moment.",
+      });
       return false;
     } finally {
       setBusy(false);
