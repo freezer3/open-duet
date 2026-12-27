@@ -202,7 +202,7 @@ function summarizeJobResult(result: string) {
   return `${clipped.slice(0, lastSpace > 120 ? lastSpace : 177)}…`;
 }
 
-function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; actionable: boolean; onAction: (action: CardAction) => void; onInteraction: (action: string, label: string) => void }) {
+function AgentCard({ idea, actionable, onAction, onInteraction, onMoved }: { idea: Idea; actionable: boolean; onAction: (action: CardAction) => void; onInteraction: (action: string, label: string) => void; onMoved?: () => void }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const renderedCardIdRef = useRef<number | null>(null);
   const renderedVersionRef = useRef(0);
@@ -276,11 +276,15 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
     };
     root.addEventListener("click", click);
     root.addEventListener("input", input);
+    // A picture that loads late pushes the buttons below it down.
+    const moved = new ResizeObserver(() => onMoved?.());
+    for (const part of root.children) moved.observe(part);
     return () => {
+      moved.disconnect();
       root.removeEventListener("input", input);
       root.removeEventListener("click", click);
     };
-  }, [actionable, idea.id, idea.version, idea.cardHtml, idea.jobOutcome]);
+  }, [actionable, idea.id, idea.version, idea.cardHtml, idea.jobOutcome, onMoved]);
 
   return (
     <div className="radar-agent-card">
@@ -557,11 +561,6 @@ export function Agency() {
     box.style.height = "";
     if (feedback) box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
   }, [feedback, active?.id]);
-  // On touch a decision waits a moment after anything that puts something else under the finger:
-  // another card, new text on this one, a notice that moves its buttons, a closed composer.
-  useLayoutEffect(() => {
-    if (isTouch()) tapRestUntilRef.current = Date.now() + TAP_REST_MS;
-  }, [active?.id, active?.version, view, composer, message, noteMaybeSent]);
   const sending = active !== null && sendingIds.includes(active.id);
   const activeLiveState = latestSelected ?? active;
   const activeJob = activeLiveState?.jobId ? {
@@ -572,6 +571,12 @@ export function Agency() {
     label: activeLiveState.jobLabel?.trim() ?? "",
   } : null;
   const jobInFlight = activeJob?.status === "queued" || activeJob?.status === "running";
+  // On touch a decision waits a moment after anything that puts something else under the finger:
+  // another card, new text on this one, a notice or a late picture that moves its buttons, a closed composer.
+  const restTaps = useCallback(() => {
+    if (isTouch()) tapRestUntilRef.current = Date.now() + TAP_REST_MS;
+  }, []);
+  useLayoutEffect(restTaps, [restTaps, active?.id, active?.version, view, composer, message, noteMaybeSent, jobInFlight]);
   const attentionIdeaId = active?.id ?? null;
   const attentionIdeaVersion = active?.version ?? null;
   const attentionDecisionAction = active?.decisionAction ?? null;
@@ -700,7 +705,8 @@ export function Agency() {
       await load(viewRef.current);
       return true;
     }
-    setMessage(isTouch() ? `${action === "no" ? "Skipped" : "Sent"}: ${target.headline}` : "");
+    const comment = !fromNoteBox && readDraft(noteKey(target))?.trim() ? " Your typed comment was not sent." : "";
+    setMessage(isTouch() ? `${action === "no" ? "Skipped" : "Sent"}: ${target.headline}${comment && `.${comment}`}` : "");
     if (fromNoteBox && document.activeElement instanceof HTMLElement) document.activeElement.blur();
     const targetView = action === "no" ? clickedView : "new";
     const preferred = targetView === clickedView ? nextSelection : null;
@@ -954,7 +960,7 @@ export function Agency() {
         <section className="radar-workspace">
           {jobInFlight && <span className="radar-working" role="status">Agency is working on this card</span>}
           <section className={`radar-card-host${sending ? " is-sending" : ""}`}>
-            <AgentCard idea={active} actionable={!jobInFlight} onAction={handleCardAction} onInteraction={(action, label) => recordCardInteraction(active, action, label)} />
+            <AgentCard idea={active} actionable={!jobInFlight} onMoved={restTaps} onAction={handleCardAction} onInteraction={(action, label) => recordCardInteraction(active, action, label)} />
           </section>
 
           {noteMaybeSent && !sending && <p className="radar-maybe-sent" role="status">{MAYBE_SENT}</p>}
