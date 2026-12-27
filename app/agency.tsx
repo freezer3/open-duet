@@ -153,6 +153,10 @@ type SortMode = { key: SortKey; dir: "desc" | "asc" };
 const SORT_KEY = "radar-sort-v2";
 const DEFAULT_SORT: SortMode = { key: "score", dir: "desc" };
 const SENDING = "Sending…";
+// Screens for fingers get bigger fields and let long content wrap. iOS zooms the page on any field under 16px.
+const CARD_TOUCH_CSS = "@media (pointer:coarse){input,textarea,select,[contenteditable]{font-size:max(16px,1em)!important}select:not([multiple]){appearance:none;min-height:44px;padding-right:32px!important;background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' fill='none' stroke='%23777' stroke-width='1.6'/%3E%3C/svg%3E\")!important;background-repeat:no-repeat!important;background-position:right 12px center!important;background-size:12px!important}summary{padding-block:11px}}@media (max-width:640px){:host{overflow-wrap:break-word}input,textarea,select{max-width:100%!important}img,svg,video{max-width:100%;height:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere}table{display:block;max-width:100%;overflow-x:auto}}";
+
+const isTouch = () => typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 
 function readSortMode(): SortMode {
   try {
@@ -214,7 +218,7 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
     const detailsState = renderedCardIdRef.current === idea.id
       ? new Map(Array.from(root.querySelectorAll("details"), (detail) => [detail.querySelector("summary")?.textContent, detail.open]))
       : new Map();
-    root.innerHTML = `<style>:host{display:block;font-family:inherit}*{box-sizing:border-box}[data-radar-action]{min-height:44px;cursor:pointer}[data-radar-action="open"]{display:inline-flex!important;align-items:center;gap:.38em}[data-radar-action="open"]::after{content:"↗";font-size:.8em;line-height:1;opacity:.68;transform:translateY(-.08em)}</style>${idea.cardHtml}`;
+    root.innerHTML = `<style>:host{display:block;font-family:inherit}*{box-sizing:border-box}[data-radar-action]{min-height:44px;cursor:pointer}[data-radar-action="open"]{display:inline-flex!important;align-items:center;gap:.38em}[data-radar-action="open"]::after{content:"↗";font-size:.8em;line-height:1;opacity:.68;transform:translateY(-.08em)}${CARD_TOUCH_CSS}</style>${idea.cardHtml}`;
     root.querySelectorAll('[data-radar-action="change"], [data-radar-action="no"]').forEach((button) => button.remove());
     root.querySelectorAll("details").forEach((detail) => {
       const open = detailsState.get(detail.querySelector("summary")?.textContent);
@@ -481,13 +485,22 @@ export function Agency() {
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
+    let run = 0;
     const refresh = async () => {
+      window.clearTimeout(timer);
+      const thisRun = ++run;
       await load();
-      if (!cancelled) timer = window.setTimeout(refresh, document.hidden ? 30000 : staleRef.current ? RETRY_MS : 10000);
+      if (!cancelled && thisRun === run) timer = window.setTimeout(refresh, document.hidden ? 30000 : staleRef.current ? RETRY_MS : 10000);
     };
+    // A phone freezes timers and drops connections in the background, so coming back reads at once.
+    const wake = () => { if (!document.hidden) void refresh(); };
     timer = window.setTimeout(refresh, 0);
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", wake);
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", wake);
       window.clearTimeout(timer);
     };
   }, [load]);
@@ -855,6 +868,7 @@ export function Agency() {
         <div className="radar-side-actions">
           <button className={`radar-tell${composer ? " is-open" : ""}`} disabled={taskSubmitting} onClick={() => (composer ? setComposer(null) : openNewTask())}>New task</button>
           <Link className="radar-settings-link" href="/settings">Settings</Link>
+          <Link className="radar-settings-link radar-phone-only" href="/stats">Stats</Link>
         </div>
         <div className="radar-sort" role="group" aria-label="Sort">
           {([["newest", "Newest"], ["score", "Score"], ["effort", "Effort"]] as const).map(([key, label]) => {
@@ -913,13 +927,13 @@ export function Agency() {
               readOnly={jobInFlight || sending}
               onChange={(event) => { updateFeedback(event.target.value); event.target.style.height = "auto"; event.target.style.height = `${Math.min(event.target.scrollHeight, 180)}px`; }}
               onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isTouch()) return;
                 event.preventDefault();
                 submitFeedback();
               }}
               placeholder={sending ? "Sending…" : jobInFlight
                 ? "Agency is already changing this card."
-                : "Add context or say what to change… Enter to start typing, Enter sends, Shift+Enter adds a line"}
+                : isTouch() ? "Say what to change…" : "Add context or say what to change… Enter to start typing, Enter sends, Shift+Enter adds a line"}
             />
             <div className="radar-inline-actions">
               <button
@@ -929,7 +943,7 @@ export function Agency() {
                 aria-label="Skip this card"
                 data-shortcut-hint="Skip · S"
                 onClick={() => submitSkip()}
-              ><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" fill="none"/></svg></button>
+              ><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" fill="none"/></svg><span className="radar-phone-only">Skip</span></button>
               <button
                 className="is-improve radar-shortcut-hint"
                 disabled={jobInFlight || sending}
@@ -950,7 +964,7 @@ export function Agency() {
 
           <div className="radar-next">
             <button className="radar-shortcut-hint" data-shortcut-hint="Previous card · ←" data-shortcut-side="start" aria-keyshortcuts="ArrowLeft" onClick={() => move(-1)} aria-label="Previous card">← Back</button>
-            <span>{selectedIndex >= 0 ? `${activeIndex + 1} of ${visibleIdeas.length}` : `Pinned · ${visibleIdeas.length} ${view}`}</span>
+            <span>{selectedIndex >= 0 ? `${activeIndex + 1} of ${visibleIdeas.length}` : `Pinned · ${visibleIdeas.length} ${view}`}<span className="radar-phone-only"> · score {impactPoints(active)} · {formatDuration(active.decisionEstimateMs)}</span></span>
             <button className="radar-shortcut-hint" data-shortcut-hint="Next card · →" aria-keyshortcuts="ArrowRight" onClick={() => move(1)} aria-label="Next card">Next →</button>
           </div>
         </section>
