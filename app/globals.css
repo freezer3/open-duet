@@ -321,7 +321,7 @@ footer.radar-footer i.is-stale { display: inline-block; vertical-align: middle; 
   button, a, select, textarea, input { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   .radar-shell textarea, .stats-shell textarea, .stats-shell input { font-size: 16px; }
   .radar-shortcut-hint::after { content: none; }
-  .radar-next button:hover { background: none; }
+  :is(.radar-next, .radar-inline-change) button:not(.is-send):hover { background: none; }
   .radar-card-host.is-sending { opacity: .6; pointer-events: none; }
 }
 
@@ -333,7 +333,7 @@ footer.radar-footer i.is-stale { display: inline-block; vertical-align: middle; 
   .radar-header { grid-template-columns: minmax(0, 1fr); }
   .radar-bar-left, .radar-header-right { display: none; }
   .radar-header nav button { flex: 1; min-height: 44px; white-space: nowrap; }
-  .radar-clusters { flex-wrap: nowrap; margin: 0 -10px; padding: 0 10px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .radar-clusters { flex-wrap: nowrap; margin: 0 -10px; padding: 0 32px 0 10px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; mask-image: linear-gradient(90deg, #000 calc(100% - 32px), transparent); }
   .radar-clusters > *, .radar-side-actions > * { flex: 0 0 auto; }
   .radar-side-actions { display: contents; }
   .radar-clusters .radar-sort { margin: 0; }
