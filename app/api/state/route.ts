@@ -4,6 +4,7 @@ import { summarizeDecisionMetrics } from "../../../lib/decision-metrics";
 import { estimateDecisionTime, type DecisionCardInput } from "../../../lib/decision-time";
 import { jobLeaseWindow } from "../../../lib/job-lifecycle";
 
+type Rows<Row> = { results: Row[] };
 type IdeaRow = DecisionCardInput & Record<string, unknown>;
 type DecisionHistoryRow = DecisionCardInput & {
   decisionAction: string | null;
@@ -66,9 +67,11 @@ export async function GET(request: Request) {
   const light = url.searchParams.get("light") === "1";
   const requestedOnlyId = Number(url.searchParams.get("only"));
   const onlyId = Number.isInteger(requestedOnlyId) && requestedOnlyId > 0 ? requestedOnlyId : null;
-  const context = await db.prepare("SELECT text, created_at AS createdAt FROM contexts ORDER BY id DESC LIMIT 1").first();
-  const topicRows = await db.prepare("SELECT id, label, hint FROM topics ORDER BY position, created_at").all<{ id: string; label: string; hint: string }>();
-  const ideas = await db.prepare(`
+  // One round trip: under load every separate query waits its turn again.
+  const [contextRows, topicRows, ideas, laneRows, jobs, completionRows] = (await db.batch([
+    db.prepare("SELECT text, created_at AS createdAt FROM contexts ORDER BY id DESC LIMIT 1"),
+    db.prepare("SELECT id, label, hint FROM topics ORDER BY position, created_at"),
+    db.prepare(`
     WITH visible_ideas AS (
       SELECT
         i.id,
@@ -116,8 +119,8 @@ export async function GET(request: Request) {
     SELECT * FROM visible_ideas
     WHERE (status = ? OR (? IS NOT NULL AND id = ?)) AND (? IS NULL OR id = ?)
     ORDER BY score DESC, id DESC
-  `).bind(light && !onlyId ? 1 : 0, leaseWindow, view, selectedCardId, selectedCardId, onlyId, onlyId).all<IdeaRow>();
-  const laneRows = await db.prepare(`
+  `).bind(light && !onlyId ? 1 : 0, leaseWindow, view, selectedCardId, selectedCardId, onlyId, onlyId),
+    db.prepare(`
     WITH latest_jobs AS (
       SELECT job.*
       FROM agent_jobs job
@@ -133,8 +136,8 @@ export async function GET(request: Request) {
     LEFT JOIN latest_jobs ON latest_jobs.idea_id = i.id
     WHERE i.card_html != '' AND i.status IN ('new', 'working', 'done')
     GROUP BY 1
-  `).all<{ status: string; total: number }>();
-  const jobs = await db.prepare(`
+  `),
+    db.prepare(`
     WITH latest_jobs AS (
       SELECT job.*
       FROM agent_jobs job
@@ -152,8 +155,8 @@ export async function GET(request: Request) {
     FROM latest_jobs
     WHERE status IN ('queued', 'running')
     GROUP BY 1
-  `).bind(leaseWindow).all<{ status: string; total: number }>();
-  const completionStats = await db.prepare(`
+  `).bind(leaseWindow),
+    db.prepare(`
     WITH latest_jobs AS (
       SELECT job.*
       FROM agent_jobs job
@@ -172,7 +175,17 @@ export async function GET(request: Request) {
       SUM(CASE WHEN i.status = 'rejected' THEN 1 ELSE 0 END) AS dismissed
     FROM ideas i
     LEFT JOIN latest_jobs ON latest_jobs.idea_id = i.id
-  `).first<{ verified: number | null; legacy: number | null; reviewReady: number | null; dismissed: number | null; points: number | null; pointsToday: number | null; verifiedToday: number | null }>();
+  `),
+  ])) as [
+    Rows<{ text: string; createdAt: string }>,
+    Rows<{ id: string; label: string; hint: string }>,
+    Rows<IdeaRow>,
+    Rows<{ status: string; total: number }>,
+    Rows<{ status: string; total: number }>,
+    Rows<{ verified: number | null; legacy: number | null; reviewReady: number | null; dismissed: number | null; points: number | null; pointsToday: number | null; verifiedToday: number | null }>,
+  ];
+  const context = contextRows.results[0] ?? null;
+  const completionStats = completionRows.results[0];
   const decisionRows = await cachedDecisionRows(db);
   const enrichedIdeas = ideas.results.map((idea) => {
     const estimate = estimateDecisionTime(idea);

@@ -5,28 +5,44 @@ export function getD1() {
   return env.DB;
 }
 
-// Schema checks, migrations, and the status reconcile are idempotent but cost
-// ~1.5 s per call. Run them once per process and then at most once a minute;
-// every other request gets the handle straight back.
-const MAINTENANCE_INTERVAL_MS = 60_000;
-let lastMaintenanceAt = 0;
-let maintenance: Promise<void> | null = null;
+// The schema is prepared once per process and the status reconcile runs at most
+// once a minute; every other request gets the handle straight back. Workers may
+// not await a promise that another request started, so each request that finds
+// the schema unprepared prepares it itself instead of sharing one promise.
+const RECONCILE_INTERVAL_MS = 60_000;
+let schemaReady = false;
+let lastReconcileAt = 0;
 
 export async function ensureDatabase() {
   const db = getD1();
-  const now = Date.now();
-  if (!maintenance || now - lastMaintenanceAt > MAINTENANCE_INTERVAL_MS) {
-    lastMaintenanceAt = now;
-    maintenance = runMaintenance(db).catch((error) => {
-      maintenance = null;
-      throw error;
+  if (!schemaReady) {
+    await prepareSchema(db);
+    schemaReady = true;
+  }
+  if (Date.now() - lastReconcileAt > RECONCILE_INTERVAL_MS) {
+    const previousReconcileAt = lastReconcileAt;
+    lastReconcileAt = Date.now();
+    // Upkeep must not take the page down: the next request tries it again.
+    await reconcileCardStatus(db).catch((error) => {
+      lastReconcileAt = previousReconcileAt;
+      console.error("Card status reconcile failed:", error);
     });
   }
-  await maintenance;
   return db;
 }
 
-async function runMaintenance(db: ReturnType<typeof getD1>) {
+type Database = ReturnType<typeof getD1>;
+
+async function addColumn(db: Database, statement: string) {
+  try {
+    await db.prepare(statement).run();
+  } catch (error) {
+    // Another request preparing the same database added it first.
+    if (!/duplicate column/i.test(String(error))) throw error;
+  }
+}
+
+async function prepareSchema(db: Database) {
   await db.batch([
     db.prepare("CREATE TABLE IF NOT EXISTS contexts (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"),
     db.prepare("CREATE TABLE IF NOT EXISTS ideas (id INTEGER PRIMARY KEY AUTOINCREMENT, headline TEXT NOT NULL, why_matters TEXT NOT NULL, impact TEXT NOT NULL, finished_work TEXT NOT NULL, primary_action TEXT NOT NULL, external_action TEXT NOT NULL, score INTEGER NOT NULL, rise_reach INTEGER NOT NULL DEFAULT 0, rise_impact INTEGER NOT NULL DEFAULT 0, rise_strategic_fit INTEGER NOT NULL DEFAULT 0, rise_ease INTEGER NOT NULL DEFAULT 0, decision_estimate_ms INTEGER NOT NULL DEFAULT 0, decision_estimate_reason TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, source_label TEXT NOT NULL, source_url TEXT NOT NULL, agent_name TEXT NOT NULL, preview_kind TEXT NOT NULL, preview_title TEXT NOT NULL, preview_body TEXT NOT NULL, preview_asset TEXT NOT NULL DEFAULT '', dedupe_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"),
@@ -41,28 +57,28 @@ async function runMaintenance(db: ReturnType<typeof getD1>) {
   const columns = await db.prepare("PRAGMA table_info(ideas)").all<{ name: string }>();
   const names = new Set(columns.results.map((column: { name: string }) => column.name));
   if (!names.has("project")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN project TEXT NOT NULL DEFAULT ''").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN project TEXT NOT NULL DEFAULT ''");
   }
   if (!names.has("category")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN category TEXT NOT NULL DEFAULT ''").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN category TEXT NOT NULL DEFAULT ''");
   }
   if (!names.has("secondary_action")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN secondary_action TEXT NOT NULL DEFAULT 'See proof'").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN secondary_action TEXT NOT NULL DEFAULT 'See proof'");
   }
   if (!names.has("card_html")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN card_html TEXT NOT NULL DEFAULT ''").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN card_html TEXT NOT NULL DEFAULT ''");
   }
   if (!names.has("agent_context")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN agent_context TEXT NOT NULL DEFAULT '{}'").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN agent_context TEXT NOT NULL DEFAULT '{}'");
   }
   if (!names.has("version")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN version INTEGER NOT NULL DEFAULT 1").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
   }
   if (!names.has("decision_estimate_ms")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN decision_estimate_ms INTEGER NOT NULL DEFAULT 0").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN decision_estimate_ms INTEGER NOT NULL DEFAULT 0");
   }
   if (!names.has("decision_estimate_reason")) {
-    await db.prepare("ALTER TABLE ideas ADD COLUMN decision_estimate_reason TEXT NOT NULL DEFAULT ''").run();
+    await addColumn(db, "ALTER TABLE ideas ADD COLUMN decision_estimate_reason TEXT NOT NULL DEFAULT ''");
   }
   const riseColumns = [
     ["rise_reach", "ALTER TABLE ideas ADD COLUMN rise_reach INTEGER NOT NULL DEFAULT 0"],
@@ -73,7 +89,7 @@ async function runMaintenance(db: ReturnType<typeof getD1>) {
   let addedRiseColumns = false;
   for (const [name, statement] of riseColumns) {
     if (names.has(name)) continue;
-    await db.prepare(statement).run();
+    await addColumn(db, statement);
     addedRiseColumns = true;
   }
   if (addedRiseColumns) {
@@ -88,42 +104,40 @@ async function runMaintenance(db: ReturnType<typeof getD1>) {
   const attentionColumns = await db.prepare("PRAGMA table_info(card_attention)").all<{ name: string }>();
   const attentionNames = new Set(attentionColumns.results.map((column: { name: string }) => column.name));
   if (!attentionNames.has("decision_source")) {
-    await db.prepare("ALTER TABLE card_attention ADD COLUMN decision_source TEXT NOT NULL DEFAULT 'user'").run();
+    await addColumn(db, "ALTER TABLE card_attention ADD COLUMN decision_source TEXT NOT NULL DEFAULT 'user'");
   }
   const jobColumns = await db.prepare("PRAGMA table_info(agent_jobs)").all<{ name: string }>();
   const jobNames = new Set(jobColumns.results.map((column: { name: string }) => column.name));
   if (!jobNames.has("ticket_outcome")) {
-    await db.prepare("ALTER TABLE agent_jobs ADD COLUMN ticket_outcome TEXT").run();
+    await addColumn(db, "ALTER TABLE agent_jobs ADD COLUMN ticket_outcome TEXT");
   }
-  // A replacement card can set an idea back to New before the agent posts its
-  // terminal outcome. Reconcile from the latest explicit marker so completed,
-  // review, and blocked remain card states instead of agent-run states. Never
-  // revive a card the user already dismissed.
-  await db.prepare(`
-    UPDATE ideas
-    SET status = CASE (
-      SELECT latest.ticket_outcome
-      FROM agent_jobs latest
-      WHERE latest.idea_id = ideas.id
-      ORDER BY latest.id DESC
-      LIMIT 1
-    )
-      WHEN 'completed' THEN 'done'
-      WHEN 'review' THEN 'new'
-      WHEN 'blocked' THEN 'new'
-      ELSE status
-    END
-    WHERE status IN ('new', 'working', 'done')
-      AND (
-        SELECT latest.ticket_outcome
-        FROM agent_jobs latest
-        WHERE latest.idea_id = ideas.id
-        ORDER BY latest.id DESC
-        LIMIT 1
-      ) IS NOT NULL
-  `).run();
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_agent_jobs_status_created ON agent_jobs(status, created_at)").run();
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_card_attention_decided ON card_attention(decided_at)").run();
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_card_interactions_card ON card_interactions(idea_id, idea_version, id)").run();
   await db.prepare("PRAGMA optimize").run();
+}
+
+// A replacement card can set an idea back to New before the agent posts its
+// terminal outcome. Reconcile from the latest explicit marker so completed,
+// review, and blocked remain card states instead of agent-run states. Never
+// revive a card the user already dismissed. Rows already in the right state are
+// left alone, so an idle page does not keep writing to the disk.
+async function reconcileCardStatus(db: Database) {
+  await db.prepare(`
+    WITH reconciled AS (
+      SELECT ideas.id, CASE latest.ticket_outcome
+        WHEN 'completed' THEN 'done'
+        WHEN 'review' THEN 'new'
+        WHEN 'blocked' THEN 'new'
+      END AS status
+      FROM ideas
+      JOIN agent_jobs latest ON latest.id = (
+        SELECT MAX(job.id) FROM agent_jobs job WHERE job.idea_id = ideas.id
+      )
+      WHERE ideas.status IN ('new', 'working', 'done')
+    )
+    UPDATE ideas SET status = reconciled.status
+    FROM reconciled
+    WHERE reconciled.id = ideas.id AND reconciled.status IS NOT NULL AND reconciled.status != ideas.status
+  `).run();
 }
