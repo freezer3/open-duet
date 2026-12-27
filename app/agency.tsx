@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cardDraftKey, keepSelectedCard, nextCardAfterRemoval } from "../lib/card-focus";
 import { cardShortcut } from "../lib/card-shortcut";
 import { clusterForCard, type Topic } from "../lib/card-cluster";
+import { dropDrafts, readDraft, useDraft, writeDraft } from "../lib/drafts";
 import { ApiError, fetchJson, postJson, RETRY_MS } from "../lib/fetch-json";
 import { compareByImpact, impactPoints } from "../lib/rise";
 import { MAX_TASK_LENGTH, submitNewTask } from "../lib/task-submission";
@@ -73,17 +74,33 @@ type CardAction = {
 // Editable parts of a card (a draft in a textarea, a select for a missing detail) carry
 // data-radar-field="<name>". Their current values travel with the clicked action, so the
 // agent acts on what the user sees and edited, not on the original card text.
+function hasValue(field: Element): field is HTMLTextAreaElement | HTMLInputElement | HTMLSelectElement {
+  return field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement || field instanceof HTMLSelectElement;
+}
+
+function fieldText(field: HTMLElement) {
+  return hasValue(field) ? field.value : field.innerText;
+}
+
 function cardFieldValues(root: ShadowRoot): string {
-  return Array.from(root.querySelectorAll<HTMLElement>("[data-radar-field]"), (field) => {
-    const value = field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement || field instanceof HTMLSelectElement
-      ? field.value
-      : field.innerText;
-    return `[${field.dataset.radarField}]\n${value.trim()}`;
-  }).join("\n\n");
+  return Array.from(root.querySelectorAll<HTMLElement>("[data-radar-field]"), (field) => (
+    `[${field.dataset.radarField}]\n${fieldText(field).trim()}`
+  )).join("\n\n");
+}
+
+const noteKey = (card: { id: number }) => `note:${cardDraftKey(card)}`;
+// Edits belong to one version of a card, so an old edit never hides an agent's new text.
+const fieldKeyStart = (cardId: number, version?: number) => `field:${cardId}:${version === undefined ? "" : `${version}:`}`;
+
+// True while the user is typing, also inside a card.
+function isTyping() {
+  let focused = document.activeElement;
+  while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+  return focused instanceof HTMLElement && (focused.isContentEditable || focused.matches("input, textarea, select"));
 }
 
 // A click that got no clear yes. Later refreshes tell whether the card has a decision.
-type UnsettledClick = { target: Idea; next: Idea | null; refused: boolean };
+type UnsettledClick = { target: Idea; next: Idea | null; refused: boolean; sentNote: string | null };
 
 type AttentionTracker = {
   id: number;
@@ -181,6 +198,7 @@ function summarizeJobResult(result: string) {
 function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; actionable: boolean; onAction: (action: CardAction) => void; onInteraction: (action: string, label: string) => void }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const renderedCardIdRef = useRef<number | null>(null);
+  const renderedVersionRef = useRef(0);
   const onActionRef = useRef(onAction);
   const onInteractionRef = useRef(onInteraction);
 
@@ -202,7 +220,18 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
       const open = detailsState.get(detail.querySelector("summary")?.textContent);
       if (open !== undefined) detail.open = open;
     });
+    // A card revised while the user is editing it keeps what they typed.
+    const editedLive = renderedCardIdRef.current === idea.id && renderedVersionRef.current !== idea.version;
+    root.querySelectorAll<HTMLElement>("[data-radar-field]").forEach((field) => {
+      const key = fieldKeyStart(idea.id, idea.version) + field.dataset.radarField;
+      const draft = readDraft(key) ?? (editedLive ? readDraft(fieldKeyStart(idea.id, renderedVersionRef.current) + field.dataset.radarField) : null);
+      if (draft === null) return;
+      if (editedLive) writeDraft(key, draft);
+      if (hasValue(field)) field.value = draft;
+      else field.innerText = draft;
+    });
     renderedCardIdRef.current = idea.id;
+    renderedVersionRef.current = idea.version;
     root.querySelectorAll<HTMLElement>('[data-radar-action="open"]').forEach((button) => {
       if (!button.title) button.title = "Opens a link";
     });
@@ -233,11 +262,17 @@ function AgentCard({ idea, actionable, onAction, onInteraction }: { idea: Idea; 
         note: cardFieldValues(root),
       });
     };
+    const input = (event: Event) => {
+      const field = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-radar-field]") : null;
+      if (field) writeDraft(fieldKeyStart(idea.id, idea.version) + field.dataset.radarField, fieldText(field));
+    };
     root.addEventListener("click", click);
+    root.addEventListener("input", input);
     return () => {
+      root.removeEventListener("input", input);
       root.removeEventListener("click", click);
     };
-  }, [actionable, idea.id, idea.cardHtml, idea.jobOutcome]);
+  }, [actionable, idea.id, idea.version, idea.cardHtml, idea.jobOutcome]);
 
   return (
     <div className="radar-agent-card">
@@ -342,12 +377,11 @@ export function Agency() {
   const selectedIdeaRef = useRef<Idea | null>(null);
   const [composer, setComposer] = useState<"task" | "context" | null>(null);
   const [contextDraft, setContextDraft] = useState("");
-  const [taskDraft, setTaskDraft] = useState("");
+  const taskDraft = useDraft("task") ?? "";
   const [taskSubmitting, setTaskSubmitting] = useState(false);
   const taskSubmittingRef = useRef(false);
   const [composerError, setComposerError] = useState("");
-  const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
-  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [sendingIds, setSendingIds] = useState<number[]>([]);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(true);
   // The last refresh failed: everything on screen stays, the poll keeps trying.
@@ -413,7 +447,8 @@ export function Agency() {
     }
     const visible = ideasForView(next.ideas, targetView, sortRef.current).filter((idea) => idea.id !== selection?.excludeId);
     setData(next);
-    const anchor = selection ? selection.preferred : selectedIdeaRef.current;
+    const preferred = selection?.preferred;
+    const anchor = selection ? visible.find((idea) => idea.id === preferred?.id) ?? null : selectedIdeaRef.current;
     selectIdea(keepSelectedCard(anchor, visible, next.ideas));
     setLoading(false);
     const unsettled = unsettledRef.current;
@@ -429,6 +464,8 @@ export function Agency() {
       setMessage(`Nothing sent: “${unsettled.target.headline}” already has a decision. Your text is still here.`);
       return;
     }
+    dropDrafts(fieldKeyStart(unsettled.target.id));
+    if (unsettled.sentNote !== null && readDraft(noteKey(unsettled.target))?.trim() === unsettled.sentNote) writeDraft(noteKey(unsettled.target), null);
     if (!current) selectIdea(visible.find((idea) => idea.id === unsettled.next?.id) ?? visible[0] ?? null);
     setMessage(`Your decision on “${unsettled.target.headline}” is already saved.`);
   }, [markStale, selectIdea, view]);
@@ -460,6 +497,8 @@ export function Agency() {
     () => (cluster === "all" ? laneIdeas : laneIdeas.filter((idea) => clusterForCard(idea, data.topics) === cluster)),
     [laneIdeas, cluster, data.topics],
   );
+  const visibleIdeasRef = useRef(visibleIdeas);
+  useEffect(() => { visibleIdeasRef.current = visibleIdeas; }, [visibleIdeas]);
   const clusterCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const topic of data.topics) counts[topic.id] = 0;
@@ -479,8 +518,8 @@ export function Agency() {
   const selectedIndex = active === null ? -1 : visibleIdeas.findIndex((idea) => idea.id === active.id);
   const activeIndex = selectedIndex >= 0 ? selectedIndex : 0;
   const latestSelected = active ? data.ideas.find((idea) => idea.id === active.id) : undefined;
-  const feedbackKey = active ? cardDraftKey(active) : "";
-  const feedback = feedbackKey ? feedbackDrafts[feedbackKey] ?? "" : "";
+  const feedback = useDraft(active ? noteKey(active) : "") ?? "";
+  const sending = active !== null && sendingIds.includes(active.id);
   const activeLiveState = latestSelected ?? active;
   const activeJob = activeLiveState?.jobId ? {
     id: activeLiveState.jobId,
@@ -570,8 +609,11 @@ export function Agency() {
   const sendToAgent = useCallback(async (target: Idea, action: "do" | "change" | "no", label: string, prompt = "", note = "") => {
     if (sendingRef.current.has(target.id)) return false;
     sendingRef.current.add(target.id);
+    setSendingIds([...sendingRef.current]);
+    if (unsettledRef.current?.target.id === target.id) unsettledRef.current = null;
     const sendingNotice = window.setTimeout(() => setMessage(SENDING), 400);
     const clickedView = viewRef.current;
+    const fromNoteBox = action === "change" && note !== "";
     const activeMs = takePendingActiveMs(target.id, target.version);
     try {
       await postJson<{ ok: boolean }>("/api/ideas/action", "ok", { id: target.id, version: target.version, status: target.status, action, label, prompt, note, activeMs });
@@ -591,30 +633,35 @@ export function Agency() {
       // the card and never replay the click. Not awaited, because a server that
       // hangs must not keep the text box locked.
       if (selectedIdeaRef.current?.id === target.id) {
-        unsettledRef.current = { target, next: nextCardAfterRemoval(target.id, visibleIdeas), refused: status === 409 };
+        unsettledRef.current = { target, next: nextCardAfterRemoval(target.id, visibleIdeasRef.current), refused: status === 409, sentNote: fromNoteBox ? note : null };
       }
       void load(viewRef.current);
       return false;
     } finally {
       window.clearTimeout(sendingNotice);
       sendingRef.current.delete(target.id);
+      setSendingIds([...sendingRef.current]);
     }
     setMessage((current) => (current === SENDING ? "" : current));
-    if (selectedIdeaRef.current?.id !== target.id || viewRef.current !== clickedView) {
-      // The user moved on while this was being saved: stay where they are.
+    dropDrafts(fieldKeyStart(target.id));
+    if (fromNoteBox) writeDraft(noteKey(target), null);
+    // Out of the lane at once, so a slow refresh cannot offer a decided card again.
+    const nextSelection = nextCardAfterRemoval(target.id, visibleIdeasRef.current);
+    setData((current) => ({ ...current, ideas: current.ideas.filter((idea) => idea.id !== target.id) }));
+    if (selectedIdeaRef.current?.id !== target.id || viewRef.current !== clickedView || (!fromNoteBox && isTyping())) {
+      // The user moved on or is typing: a late answer must not move them.
       await load(viewRef.current);
       return true;
     }
     setMessage("");
-    const targetView = action === "no" ? view : "new";
-    const nextSelection = targetView === view
-      ? nextCardAfterRemoval(target.id, visibleIdeas)
-      : ideasForView(data.ideas, targetView, sortRef.current)[0] ?? null;
+    if (fromNoteBox && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    const targetView = action === "no" ? clickedView : "new";
+    const preferred = targetView === clickedView ? nextSelection : null;
     setView(targetView);
-    selectIdea(nextSelection);
-    await load(targetView, { preferred: nextSelection, excludeId: target.id });
+    selectIdea(preferred);
+    await load(targetView, { preferred, excludeId: target.id });
     return true;
-  }, [data.ideas, load, selectIdea, takePendingActiveMs, view, visibleIdeas]);
+  }, [load, selectIdea, takePendingActiveMs]);
 
   const handleCardAction = useCallback((payload: CardAction) => {
       if (!active) return;
@@ -630,59 +677,20 @@ export function Agency() {
       void sendToAgent(active, payload.action, label, prompt, payload.note?.slice(0, 20000) || "");
   }, [active, recordCardInteraction, sendToAgent]);
 
-  const submitFeedback = useCallback(async () => {
+  const submitFeedback = useCallback(() => {
     const note = feedback.trim();
-    const target = active;
-    if (!target || !note || jobInFlight || feedbackSubmitting) return;
+    if (!active || !note || jobInFlight) return;
+    void sendToAgent(active, "change", "New context", "", note);
+  }, [active, feedback, jobInFlight, sendToAgent]);
 
-    setFeedbackSubmitting(true);
-    try {
-      const sent = await sendToAgent(
-        target,
-        "change",
-        "New context",
-        "",
-        note,
-      );
-      // Only a note that was sent leaves the box; other buttons do not carry it.
-      if (sent) {
-        setFeedbackDrafts((current) => {
-          const next = { ...current };
-          delete next[cardDraftKey(target)];
-          return next;
-        });
-      }
-    } finally {
-      setFeedbackSubmitting(false);
-    }
-  }, [active, feedback, feedbackSubmitting, jobInFlight, sendToAgent]);
+  const submitImprove = useCallback(() => {
+    if (!active || jobInFlight) return;
+    void sendToAgent(active, "change", "Auto-improve", "Auto-improve this card using the Agency skill.");
+  }, [active, jobInFlight, sendToAgent]);
 
-  const submitImprove = useCallback(async () => {
-    if (!active || jobInFlight || feedbackSubmitting) return;
-
-    setFeedbackSubmitting(true);
-    try {
-      await sendToAgent(
-        active,
-        "change",
-        "Auto-improve",
-        "Auto-improve this card using the Agency skill.",
-      );
-    } finally {
-      setFeedbackSubmitting(false);
-    }
-  }, [active, feedbackSubmitting, jobInFlight, sendToAgent]);
-
-  const submitSkip = useCallback(async () => {
-    if (!active || feedbackSubmitting) return;
-
-    setFeedbackSubmitting(true);
-    try {
-      await sendToAgent(active, "no", "Skip");
-    } finally {
-      setFeedbackSubmitting(false);
-    }
-  }, [active, feedbackSubmitting, sendToAgent]);
+  const submitSkip = useCallback(() => {
+    if (active) void sendToAgent(active, "no", "Skip");
+  }, [active, sendToAgent]);
 
   useEffect(() => {
     if (!active || composer) return;
@@ -704,10 +712,10 @@ export function Agency() {
       });
       if (action === "skip") {
         event.preventDefault();
-        void submitSkip();
+        submitSkip();
       } else if (action === "improve") {
         event.preventDefault();
-        void submitImprove();
+        submitImprove();
       } else if (action === "previous") {
         event.preventDefault();
         move(-1);
@@ -716,7 +724,7 @@ export function Agency() {
         move(1);
       } else if (action === "focus") {
         const box = document.querySelector<HTMLTextAreaElement>(".radar-inline-change textarea");
-        if (box && !box.disabled) {
+        if (box && !box.readOnly) {
           event.preventDefault();
           box.focus();
         }
@@ -742,7 +750,7 @@ export function Agency() {
         const filtered = newIdeas.filter((idea) => cluster === "all" || clusterForCard(idea, data.topics) === cluster);
         const candidates = filtered.length ? filtered : newIdeas;
         const next = active ? nextCardAfterRemoval(active.id, candidates) ?? candidates[0] ?? null : candidates[0] ?? null;
-        setTaskDraft("");
+        writeDraft("task", null);
         setMessage(`Task queued · #${jobId}. You can keep reviewing.`);
         if (composerRef.current !== "task") {
           // The user moved on while this was being saved: stay where they are.
@@ -791,8 +799,7 @@ export function Agency() {
 
   function updateFeedback(value: string) {
     if (!active) return;
-    const key = cardDraftKey(active);
-    setFeedbackDrafts((current) => ({ ...current, [key]: value }));
+    writeDraft(noteKey(active), value);
   }
 
   function openNewTask() {
@@ -881,7 +888,7 @@ export function Agency() {
         <section className="radar-task" aria-busy={taskSubmitting}>
           <label className="is-once">
             <span>New task</span>
-            <textarea value={taskDraft} disabled={taskSubmitting} maxLength={MAX_TASK_LENGTH} onChange={(event) => setTaskDraft(event.target.value)} placeholder="One task, in your words. Agency carries your dream with it." />
+            <textarea value={taskDraft} disabled={taskSubmitting} maxLength={MAX_TASK_LENGTH} onChange={(event) => writeDraft("task", event.target.value)} placeholder="One task, in your words. Agency carries your dream with it." />
           </label>
           {composerError && <p className="radar-task-error" role="alert">{composerError}</p>}
           <footer>
@@ -903,40 +910,40 @@ export function Agency() {
               aria-label="Change this card"
               value={feedback}
               rows={1}
-              disabled={jobInFlight || feedbackSubmitting}
+              readOnly={jobInFlight || sending}
               onChange={(event) => { updateFeedback(event.target.value); event.target.style.height = "auto"; event.target.style.height = `${Math.min(event.target.scrollHeight, 180)}px`; }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
                 event.preventDefault();
-                void submitFeedback();
+                submitFeedback();
               }}
-              placeholder={jobInFlight || feedbackSubmitting
+              placeholder={sending ? "Sending…" : jobInFlight
                 ? "Agency is already changing this card."
                 : "Add context or say what to change… Enter to start typing, Enter sends, Shift+Enter adds a line"}
             />
             <div className="radar-inline-actions">
               <button
                 className="is-skip radar-shortcut-hint"
-                disabled={feedbackSubmitting}
+                disabled={sending}
                 aria-keyshortcuts="S"
                 aria-label="Skip this card"
                 data-shortcut-hint="Skip · S"
-                onClick={() => void submitSkip()}
+                onClick={() => submitSkip()}
               ><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" fill="none"/></svg></button>
               <button
                 className="is-improve radar-shortcut-hint"
-                disabled={jobInFlight || feedbackSubmitting}
+                disabled={jobInFlight || sending}
                 aria-keyshortcuts="I"
-                onClick={() => void submitImprove()}
+                onClick={() => submitImprove()}
                 aria-label="Auto-improve this card"
                 data-shortcut-hint="Auto-improve · I"
               ><span aria-hidden="true">✦</span> Auto-improve</button>
               <button
                 className="is-send radar-shortcut-hint"
-                disabled={jobInFlight || feedbackSubmitting || !feedback.trim()}
+                disabled={jobInFlight || sending || !feedback.trim()}
                 aria-label="Send"
                 data-shortcut-hint="Send · Enter in feedback"
-                onClick={() => void submitFeedback()}
+                onClick={() => submitFeedback()}
               ><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" fill="none"/></svg></button>
             </div>
           </section>

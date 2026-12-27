@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import type { Topic } from "../../lib/card-cluster";
+import { readDraft, useDraft, writeDraft } from "../../lib/drafts";
 import { ApiError, fetchJson, postJson } from "../../lib/fetch-json";
 import { useJson } from "../../lib/use-json";
 
@@ -15,7 +16,7 @@ export default function SettingsPage() {
   const list = useJson<{ topics: Topic[] }>("/api/topics", "topics", topicsRevision);
   const topics = list.data?.topics ?? [];
   // null = untouched, so the box shows what is saved.
-  const [dreamDraft, setDreamDraft] = useState<string | null>(null);
+  const dreamDraft = useDraft("dream");
   const [justSavedDream, setJustSavedDream] = useState<string | null>(null);
   const savedDream = justSavedDream ?? state.data?.context?.text ?? "";
   const dream = dreamDraft ?? savedDream;
@@ -46,12 +47,16 @@ export default function SettingsPage() {
   async function saveDream() {
     const text = dream.trim();
     if (!text || text === savedDream.trim()) return;
-    if (await save("dream", () => postJson<{ ok: boolean }>("/api/context", "ok", { text }))) setJustSavedDream(text);
+    if (!(await save("dream", () => postJson<{ ok: boolean }>("/api/context", "ok", { text })))) return;
+    setJustSavedDream(text);
+    // Keep what was typed while the save was on its way.
+    if (readDraft("dream")?.trim() === text) writeDraft("dream", null);
   }
   async function saveTopic() {
     if (!editing || !editing.label.trim()) return;
-    if (!await save("topics", () => postJson<{ ok: boolean }>("/api/topics", "ok", editing))) return;
-    setEditing(null);
+    const sent = editing;
+    if (!await save("topics", () => postJson<{ ok: boolean }>("/api/topics", "ok", sent))) return;
+    setEditing((current) => (current === sent ? null : current));
     setTopicsRevision((current) => current + 1);
   }
   async function removeTopic(id: string) {
@@ -74,7 +79,7 @@ export default function SettingsPage() {
           <h2>My dream</h2>
           <p>Your goals and priorities. Your coding agent reads this before finding ideas and keeps its private profile up to date. Edit it whenever your priorities change.</p>
         </div>
-        <textarea className="settings-dream" value={dream} disabled={!state.data} onChange={(event) => setDreamDraft(event.target.value)} placeholder="What you are aiming at, what to keep monitoring, what to leave alone." />
+        <textarea className="settings-dream" value={dream} disabled={!state.data} onChange={(event) => writeDraft("dream", event.target.value)} placeholder="What you are aiming at, what to keep monitoring, what to leave alone." />
         {error?.section === "dream" && <p className="radar-task-error" role="alert">{error.text}</p>}
         <div className="settings-actions">
           <button className="is-dark" disabled={!dreamChanged || busy} onClick={() => void saveDream()}>{dreamChanged ? "Save dream" : "Saved"}</button>

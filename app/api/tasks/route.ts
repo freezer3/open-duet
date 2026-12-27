@@ -39,7 +39,7 @@ export async function POST(request: Request) {
   }
 
   const taskKey = `user-task-${crypto.randomUUID()}`;
-  const headline = task.replace(/\s+/g, " ").slice(0, 180);
+  const headline = task.replace(/\s+/g, " ").slice(0, 180).toWellFormed();
   const agentContext = JSON.stringify({
     kind: "user_task",
     task,
